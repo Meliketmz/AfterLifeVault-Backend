@@ -1,0 +1,455 @@
+# AfterLifeVault Backend API Referansı
+
+Bu belge mevcut FastAPI kodunda tanımlı HTTP uç noktalarını, istek ve yanıt
+şemalarını, kimlik doğrulamayı ve hata davranışlarını açıklar. Örneklerdeki
+`https://api.example.com` yerine dağıtım adresinizi kullanın.
+
+## Genel bilgiler
+
+- Tüm API yolları büyük/küçük harfe duyarlıdır.
+- JSON gövdeli isteklerde `Content-Type: application/json` gönderin.
+- Kimlik doğrulamalı uç noktalar `Authorization: Bearer <access_token>` ister.
+- JWT, `/api/auth/login` yanıtındaki `access_token` alanıdır; 15 dakika geçerlidir.
+- `owner_user_id` veya `recipient_id` query parametresiyle sahiplik belirlenmez.
+  Kullanıcı kimliği doğrulanmış JWT'den alınır.
+- Tarih/saat değerleri ISO 8601 biçiminde, saat dilimi içerecek şekilde gönderilmelidir.
+- API'de sayfalama veya filtre parametresi tanımlı değildir.
+- Swagger arayüzü `/docs`, OpenAPI JSON belgesi `/openapi.json` adresindedir.
+
+## Uç noktaların özeti
+
+| Yöntem | Yol | Kimlik doğrulama | Başarılı durum |
+|---|---|---:|---:|
+| GET | `/health` | Hayır | 200 |
+| GET | `/api/hello` | Hayır | 200 |
+| POST | `/api/auth/email-verification/request` | Hayır | 202 |
+| POST | `/api/auth/email-verification/confirm` | Hayır | 200 |
+| POST | `/api/auth/register` | Hayır | 201 |
+| POST | `/api/auth/login` | Hayır | 200 |
+| POST | `/api/vault-items` | Evet | 201 |
+| GET | `/api/vault-items` | Evet | 200 |
+| GET | `/api/vault-items/{item_id}` | Evet | 200 |
+| PUT | `/api/vault-items/{item_id}` | Evet | 200 |
+| DELETE | `/api/vault-items/{item_id}` | Evet | 204 |
+| POST | `/api/recipients` | Evet | 201 |
+| GET | `/api/recipients` | Evet | 200 |
+| GET | `/api/recipients/{recipient_id}` | Evet | 200 |
+| DELETE | `/api/recipients/{recipient_id}` | Evet | 204 |
+| POST | `/api/access-codes` | Evet | 201 |
+| GET | `/api/access-codes` | Evet | 200 |
+| GET | `/api/access-codes/{access_code_id}` | Evet | 200 |
+| PUT | `/api/access-codes/{access_code_id}` | Evet | 200 |
+| DELETE | `/api/access-codes/{access_code_id}` | Evet | 204 |
+
+`/health` uygulama şemasında (Swagger/OpenAPI) gösterilmez.
+
+## Ortak hata yanıtları
+
+JSON hata yanıtları çoğunlukla şu biçimdedir:
+
+```json
+{
+  "detail": "Hata açıklaması"
+}
+```
+
+| HTTP kodu | Anlamı ve görülen davranış |
+|---|---|
+| 400 | E-posta doğrulama kodu geçersiz, süresi dolmuş, daha önce kullanılmış veya deneme sınırı aşılmıştır. |
+| 401 | Bearer token eksik/geçersiz/süresi dolmuştur ya da giriş bilgileri hatalıdır. Korunan uç noktalarda `WWW-Authenticate: Bearer` başlığı döner. |
+| 403 | Kayıt için e-posta henüz doğrulanmamıştır. Uygulamanın genel 403 işleyicisi ayrıntıyı `Bu kaynağa erişim izniniz yok.` olarak döndürür. |
+| 404 | İstenen kaynak yoktur veya başka kullanıcıya aittir. Genel 404 işleyicisi ayrıntıyı `İstenen kaynak bulunamadı.` olarak döndürür. |
+| 409 | Kayıt olmaya çalışılan e-posta zaten kullanımdadır. |
+| 422 | Gövde, path parametresi veya alan doğrulaması başarısızdır. Yanıtta `detail` dizisi ve alan konumu (`loc`) bulunur. |
+| 429 | E-posta doğrulama kodu için bir dakikalık gönderim bekleme süresi dolmamıştır. |
+| 500 | Beklenmeyen sunucu, veritabanı, SMTP veya yapılandırma hatasıdır. |
+
+Örnek 422 yanıtı (ayrıntı metni alana göre değişir):
+
+```json
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": ["body", "email"],
+      "msg": "Field required",
+      "input": {}
+    }
+  ]
+}
+```
+
+## Sağlık ve örnek uç noktalar
+
+### `GET /health`
+
+Kimlik doğrulama gerekmez. Uygulama süreç seviyesinde çalışıyorsa:
+
+```json
+{
+  "status": "ok"
+}
+```
+
+Bu uç nokta veritabanı bağlantısını sınamaz.
+
+### `GET /api/hello`
+
+Kimlik doğrulama gerekmez. Yanıt `200`:
+
+```json
+{
+  "message": "Hello from FastAPI!"
+}
+```
+
+## E-posta doğrulama ve hesap
+
+### `POST /api/auth/email-verification/request`
+
+E-posta adresine altı haneli doğrulama kodu gönderir.
+
+İstek:
+
+```json
+{
+  "email": "user@example.com"
+}
+```
+
+- `email`: string, 3–320 karakter. Baş/son boşluklar kaldırılır ve küçük harfe
+  dönüştürülür; mevcut doğrulama adres içinde `@` bulunmasını kontrol eder.
+- Başarılı yanıt `202 Accepted`:
+
+```json
+{
+  "message": "E-posta adresi kayıtlıysa doğrulama kodu gönderildi."
+}
+```
+
+Yanıt, e-postanın kayıtlı olup olmadığını açıklamamak için geneldir. Kod bir
+dakika geçerlidir; yeni kod istemek için bir dakika beklenir. Kodun en fazla
+beş doğrulama denemesi vardır. Tekrar istek çok erken yapılırsa `429` döner.
+SMTP yapılandırması veya gönderimi başarısız olursa istek `500` ile sonuçlanabilir.
+
+### `POST /api/auth/email-verification/confirm`
+
+E-postaya gönderilen kodu doğrular.
+
+İstek:
+
+```json
+{
+  "email": "user@example.com",
+  "code": "042731"
+}
+```
+
+- `email`: string, 3–320 karakter; baş/son boşluklar kaldırılır ve küçük harfe
+  dönüştürülür.
+- `code`: tam olarak altı rakam.
+- Başarılı yanıt `200`:
+
+```json
+{
+  "message": "E-posta başarıyla doğrulandı."
+}
+```
+
+Kod bulunamaz, yanlış, süresi dolmuş, daha önce kullanılmış veya deneme limiti
+aşılmışsa `400` ve `{"detail":"Kod geçersiz."}` döner.
+
+### `POST /api/auth/register`
+
+Doğrulanmış e-posta için kullanıcı oluşturur. Bu uç nokta JWT istemez.
+
+İstek:
+
+```json
+{
+  "name": "Ada Yılmaz",
+  "email": "user@example.com",
+  "password": "en-az-12-karakter"
+}
+```
+
+- `name`: string, 1–150 karakter; boşluklardan oluşamaz, baş/son boşluklar
+  kaldırılır.
+- `email`: string, 3–320 karakter; normalize edilir.
+- `password`: string, 12–128 karakter.
+
+Başarılı yanıt `201 Created`:
+
+```json
+{
+  "id": "8e1de990-36c0-4b59-9db6-38e49fed1a08",
+  "name": "Ada Yılmaz",
+  "email": "user@example.com"
+}
+```
+
+E-posta doğrulanmamışsa `403`; e-posta zaten kayıtlıysa `409` döner. Parola
+yanıtta yer almaz ve veritabanında Argon2id özeti olarak saklanır. Kayıt
+yanıtı JWT içermez; korumalı uç noktaları kullanmadan önce giriş yapın.
+
+### `POST /api/auth/login`
+
+İstek:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "en-az-12-karakter"
+}
+```
+
+- `email`: string, 3–320 karakter; normalize edilir.
+- `password`: string, 1–128 karakter.
+
+Başarılı yanıt `200`:
+
+```json
+{
+  "access_token": "<JWT>",
+  "token_type": "bearer",
+  "expires_in": 900,
+  "user": {
+    "id": "8e1de990-36c0-4b59-9db6-38e49fed1a08",
+    "name": "Ada Yılmaz",
+    "email": "user@example.com"
+  }
+}
+```
+
+Token HS256 ile imzalanır, `sub` kullanıcı UUID'sini, `iss` `afterlifevault-api`
+değerini içerir ve 15 dakika sonra sona erer. Hatalı parola, bulunamayan kullanıcı,
+doğrulanmamış e-posta veya parolası tanımlanmamış eski kullanıcı için aynı
+`401` yanıtı döner:
+
+```json
+{
+  "detail": "E-posta veya parola hatalı."
+}
+```
+
+## Vault kayıtları
+
+Tüm vault uç noktaları JWT ister. Kayıt sahibinin UUID'si istek gövdesinden veya
+query parametresinden değil, doğrulanmış token'dan alınır.
+
+### `POST /api/vault-items`
+
+İstek:
+
+```json
+{
+  "title": "Aileme mesaj",
+  "type": "message",
+  "content": "Saklanacak içerik",
+  "status": "active"
+}
+```
+
+- `title`: string, 1–255 karakter, boş olamaz.
+- `type`: string, 1–50 karakter, boş olamaz.
+- `content`: string, en az 1 karakter, boş olamaz.
+- `status`: string, en fazla 30 karakter, boş olamaz; gönderilmezse `active`.
+- Alanlar boşluklardan oluşamaz. `content` için baş/son boşluklar saklanır.
+- `status` için enum veya iş akışı doğrulaması uygulanmaz.
+
+Başarılı yanıt `201 Created`:
+
+```json
+{
+  "id": "cd3af86a-2752-405a-875b-e2440f41a067",
+  "owner_user_id": "8e1de990-36c0-4b59-9db6-38e49fed1a08",
+  "title": "Aileme mesaj",
+  "type": "message",
+  "content": "Saklanacak içerik",
+  "status": "active"
+}
+```
+
+`owner_user_id` yanıt alanıdır; istekten kabul edilmez.
+
+### `GET /api/vault-items`
+
+JWT sahibinin tüm kayıtlarını UUID sırasıyla döndürür. Query parametresi yoktur.
+Başarılı yanıt `200` ve kayıt dizisidir; kayıt yoksa `[]`.
+
+### `GET /api/vault-items/{item_id}`
+
+- Path parametresi `item_id`: UUID.
+- Başarılı yanıt `200` ve Vault yanıt nesnesi.
+- Kayıt bulunamazsa veya başka kullanıcıya aitse genel `404` yanıtı.
+
+### `PUT /api/vault-items/{item_id}`
+
+Tam güncellemedir; aşağıdaki alanların tümü zorunludur:
+
+```json
+{
+  "title": "Güncel başlık",
+  "type": "message",
+  "content": "Güncel içerik",
+  "status": "active"
+}
+```
+
+Alan sınırları `POST /api/vault-items` ile aynıdır; `status` güncellemede
+zorunludur. Başarılı yanıt `200` ve güncel Vault yanıt nesnesidir. Kayıt bulunamaz
+veya kullanıcıya ait değilse genel `404`.
+
+### `DELETE /api/vault-items/{item_id}`
+
+- Path parametresi `item_id`: UUID.
+- Başarılı silme `204 No Content` döner; gövde yoktur.
+- Kayıt bulunamaz veya kullanıcıya ait değilse genel `404`.
+
+## Alıcılar
+
+Tüm alıcı uç noktaları JWT ister. Alıcılar token sahibine bağlanır.
+
+### `POST /api/recipients`
+
+İstek:
+
+```json
+{
+  "name": "Ece Yılmaz",
+  "email": "ece@example.com"
+}
+```
+
+- `name`: string, 1–150 karakter; boş olamaz, baş/son boşlukları kaldırılır.
+- `email`: string, 3–320 karakter; normalize edilir.
+
+Başarılı yanıt `201 Created`:
+
+```json
+{
+  "id": "518d63f6-ecf3-4981-9139-478377251b50",
+  "name": "Ece Yılmaz",
+  "email": "ece@example.com"
+}
+```
+
+### `GET /api/recipients`
+
+JWT sahibinin alıcılarını ada ve UUID'ye göre sıralı döndürür. Query parametresi
+yoktur. Başarılı yanıt `200` ve alıcı dizisidir; kayıt yoksa `[]`.
+
+### `GET /api/recipients/{recipient_id}`
+
+- Path parametresi `recipient_id`: UUID.
+- Başarılı yanıt `200` ve alıcı nesnesidir.
+- Kayıt bulunamazsa veya başka kullanıcıya aitse genel `404`.
+
+### `DELETE /api/recipients/{recipient_id}`
+
+- Path parametresi `recipient_id`: UUID.
+- Başarılı yanıt `204 No Content`; gövde yoktur.
+- Kayıt bulunamazsa veya başka kullanıcıya aitse genel `404`.
+- Veritabanı ilişkileri nedeniyle alıcı silinince ona bağlı erişim kodları da
+  silinir.
+
+**Alıcı güncelleme uç noktası tanımlı değildir.**
+
+## Erişim kodları
+
+Tüm erişim kodu uç noktaları JWT ister. Kod, yalnızca token sahibinin alıcısına
+bağlıysa görüntülenebilir veya değiştirilebilir. API yanıtlarında `code_hash`
+alanı bulunmaz.
+
+### `POST /api/access-codes`
+
+İstek:
+
+```json
+{
+  "recipient_id": "518d63f6-ecf3-4981-9139-478377251b50",
+  "code_hash": "<uygulamanın oluşturduğu kod özeti>",
+  "expires_at": "2030-01-01T10:00:00Z"
+}
+```
+
+- `recipient_id`: UUID; ilgili alıcı mevcut kullanıcıya ait olmalıdır.
+- `code_hash`: string, 1–255 karakter; boş olamaz.
+- `expires_at`: saat dilimli ISO 8601 datetime ve gelecekte olmalıdır.
+- `used` alanı oluşturma isteğinde alınmaz; veritabanı varsayılanı `false` olur.
+
+Başarılı yanıt `201 Created`:
+
+```json
+{
+  "id": "037d8ded-5e62-415d-b938-80f3a6dd50b3",
+  "recipient_id": "518d63f6-ecf3-4981-9139-478377251b50",
+  "expires_at": "2030-01-01T10:00:00Z",
+  "used": false
+}
+```
+
+Alıcı yoksa veya başka kullanıcıya aitse genel `404`; geçersiz alan/path değeri
+`422` döner. Önemli: API `code_hash` üretmez veya algoritmasını doğrulamaz; verilen
+değeri kırparak olduğu gibi saklar. İstemci hash üretmelidir.
+
+### `GET /api/access-codes`
+
+JWT sahibinin tüm alıcılarına bağlı erişim kodlarını sona erme zamanına göre
+azalan sırayla döndürür. Query parametresi yoktur. Başarılı yanıt `200` ve
+kod dizisidir; kayıt yoksa `[]`.
+
+### `GET /api/access-codes/{access_code_id}`
+
+- Path parametresi `access_code_id`: UUID.
+- Başarılı yanıt `200` ve erişim kodu yanıt nesnesidir.
+- Kod bulunamazsa veya başka kullanıcıya ait alıcıya bağlıysa genel `404`.
+
+### `PUT /api/access-codes/{access_code_id}`
+
+Tam güncellemedir; aşağıdaki alanların tümü zorunludur:
+
+```json
+{
+  "code_hash": "<uygulamanın oluşturduğu kod özeti>",
+  "expires_at": "2030-01-01T10:00:00Z",
+  "used": false
+}
+```
+
+- `code_hash`: string, 1–255 karakter; boş olamaz.
+- `expires_at`: saat dilimli ve güncelleme anında gelecekte olmalıdır.
+- `used`: boolean.
+
+Başarılı yanıt `200` ve erişim kodu yanıt nesnesidir. Kod bulunamaz veya başka
+kullanıcıya aitse genel `404`; geçersiz alan/path değeri `422`.
+
+### `DELETE /api/access-codes/{access_code_id}`
+
+- Path parametresi `access_code_id`: UUID.
+- Başarılı silme `204 No Content`; gövde yoktur.
+- Kod bulunamaz veya başka kullanıcıya aitse genel `404`.
+
+## Veri saklama ve mevcut sınırlamalar
+
+- Vault kayıtları PostgreSQL'de saklanır ve API'de yalnızca JWT sahibi tarafından
+  erişilebilir.
+- Vault `content` alanı uygulama katmanında şifrelenmez; JWT şifreleme değildir.
+- Erişim kodu uç noktaları kayıt yönetimi sunar; alıcı için kod doğrulama,
+  kodu tüketme veya vault içeriğini serbest bırakma uç noktası tanımlı değildir.
+- `VAULT_RECIPIENT` ilişkisini yöneten HTTP uç noktası mevcut değildir.
+- Alıcı güncelleme, refresh/logout, parola sıfırlama, sayfalama ve yönetici
+  uç noktaları mevcut değildir.
+- Eski şemadaki sahibi atanmamış alıcılar otomatik olarak kullanıcıya bağlanmaz.
+
+## Dağıtım yapılandırması
+
+Uygulamayı başlatmak ve API'leri kullanmak için:
+
+- `DATABASE_URL_POOLED` veya `DATABASE_URL`: PostgreSQL bağlantı adresi.
+- `JWT_SECRET_KEY`: en az 32 bayt rastgele gizli anahtar.
+- E-posta doğrulama için `EMAIL_VERIFICATION_SECRET`.
+- SMTP için `SMTP_SERVER`, `SMTP_LOGIN`, `SMTP_PASS`, `SMTP_PORT`, `MAIL_FROM`.
+
+Tablo ve indeksleri oluşturmak/güncellemek için `python init_db.py` çalıştırın.
+İlk e-posta doğrulama isteği SMTP sunucusuna erişebilmelidir.

@@ -93,6 +93,9 @@ uvicorn main:app --reload
 API: <http://127.0.0.1:8000/api/hello>  
 Swagger dokümantasyonu: <http://127.0.0.1:8000/docs>
 
+Tüm uç noktalar, alan doğrulamaları, örnek istek/yanıtlar ve hata kodları için
+[API_REFERENCE.md](./API_REFERENCE.md) dosyasına bakın.
+
 Vault CRUD endpointleri `/api/vault-items` altında bulunur; kayıt oluştururken
 `title`, `type`, `content` ve isteğe bağlı `status` gönderilir. Kaydın sahibi
 JWT'den belirlenir, istemciden kullanıcı ID'si alınmaz.
