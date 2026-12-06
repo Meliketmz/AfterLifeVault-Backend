@@ -57,10 +57,10 @@ JSON hata yanıtları çoğunlukla şu biçimdedir:
 |---|---|
 | 400 | E-posta doğrulama kodu geçersiz, süresi dolmuş, daha önce kullanılmış veya deneme sınırı aşılmıştır. |
 | 401 | Bearer token eksik/geçersiz/süresi dolmuştur ya da giriş bilgileri hatalıdır. Korunan uç noktalarda `WWW-Authenticate: Bearer` başlığı döner. |
-| 403 | Kayıt için e-posta henüz doğrulanmamıştır. Uygulamanın genel 403 işleyicisi ayrıntıyı `Bu kaynağa erişim izniniz yok.` olarak döndürür. |
+| 403 | Kayıt kanıtı geçersizdir, süresi dolmuştur, daha önce kullanılmıştır veya e-posta adresiyle eşleşmez. Genel yanıt `Bu kaynağa erişim izniniz yok.` şeklindedir. |
 | 404 | İstenen kaynak yoktur veya başka kullanıcıya aittir. Genel 404 işleyicisi ayrıntıyı `İstenen kaynak bulunamadı.` olarak döndürür. |
 | 409 | Kayıt olmaya çalışılan e-posta zaten kullanımdadır. |
-| 422 | Gövde, path parametresi veya alan doğrulaması başarısızdır. Yanıtta `detail` dizisi ve alan konumu (`loc`) bulunur. |
+| 422 | Gövde, path parametresi veya alan doğrulaması başarısızdır. Yanıtta `detail` dizisi ve alan konumu (`loc`) bulunur. Kayıt yanıtı gönderilen değerleri `input` alanında yansıtmaz. |
 | 429 | E-posta doğrulama kodu için bir dakikalık gönderim bekleme süresi dolmamıştır. |
 | 500 | Beklenmeyen sunucu, veritabanı, SMTP veya yapılandırma hatasıdır. |
 
@@ -131,6 +131,9 @@ Yanıt, e-postanın kayıtlı olup olmadığını açıklamamak için geneldir. 
 dakika geçerlidir; yeni kod istemek için bir dakika beklenir. Kodun en fazla
 beş doğrulama denemesi vardır. Tekrar istek çok erken yapılırsa `429` döner.
 SMTP yapılandırması veya gönderimi başarısız olursa istek `500` ile sonuçlanabilir.
+Doğrulanmış bir hesap veya geçerli bir kayıt kanıtı zaten varsa uç aynı
+`202` yanıtını döndürür ve yeni e-posta göndermez. Kayıt kanıtı kaybolursa
+süresi dolduktan sonra yeni bir kod istenebilir.
 
 ### `POST /api/auth/email-verification/confirm`
 
@@ -152,16 +155,23 @@ E-postaya gönderilen kodu doğrular.
 
 ```json
 {
-  "message": "E-posta başarıyla doğrulandı."
+  "message": "E-posta başarıyla doğrulandı.",
+  "registration_proof": "<kayıt kanıtı>"
 }
 ```
+
+Yanıtta `Cache-Control: no-store` bulunur. `registration_proof`, doğrulanan
+e-posta adresine bağlı ve beş dakika geçerli tek kullanımlık bir değerdir.
+İstemci bu değeri aynı e-posta adresiyle kayıt isteğinde gönderir. Kanıtı
+yerel kalıcı depoya veya günlüklere yazmayın.
 
 Kod bulunamaz, yanlış, süresi dolmuş, daha önce kullanılmış veya deneme limiti
 aşılmışsa `400` ve `{"detail":"Kod geçersiz."}` döner.
 
 ### `POST /api/auth/register`
 
-Doğrulanmış e-posta için kullanıcı oluşturur. Bu uç nokta JWT istemez.
+Geçerli kayıt kanıtıyla doğrulanmış e-posta için kullanıcı oluşturur. Bu uç
+nokta JWT istemez.
 
 İstek:
 
@@ -169,7 +179,8 @@ Doğrulanmış e-posta için kullanıcı oluşturur. Bu uç nokta JWT istemez.
 {
   "name": "Ada Yılmaz",
   "email": "user@example.com",
-  "password": "en-az-12-karakter"
+  "password": "en-az-12-karakter",
+  "registration_proof": "<confirm yanıtındaki kayıt kanıtı>"
 }
 ```
 
@@ -177,6 +188,7 @@ Doğrulanmış e-posta için kullanıcı oluşturur. Bu uç nokta JWT istemez.
   kaldırılır.
 - `email`: string, 3–320 karakter; normalize edilir.
 - `password`: string, 12–128 karakter.
+- `registration_proof`: zorunlu, 43 karakterlik URL güvenli string.
 
 Başarılı yanıt `201 Created`:
 
@@ -188,9 +200,12 @@ Başarılı yanıt `201 Created`:
 }
 ```
 
-E-posta doğrulanmamışsa `403`; e-posta zaten kayıtlıysa `409` döner. Parola
-yanıtta yer almaz ve veritabanında Argon2id özeti olarak saklanır. Kayıt
-yanıtı JWT içermez; korumalı uç noktaları kullanmadan önce giriş yapın.
+Kanıt geçersizse, süresi dolmuşsa, daha önce kullanılmışsa veya e-posta
+adresiyle eşleşmiyorsa `403` döner. Kanıt alanı eksikse veya biçimi
+geçersizse `422` döner. Geçerli kanıtla yapılan kayıtta e-posta zaten
+kayıtlıysa `409` döner. Hesap oluşturma ve kanıt tüketimi aynı veritabanı
+işleminde gerçekleşir. Parola yanıtta yer almaz ve veritabanında Argon2id
+özeti olarak saklanır. Korumalı uç noktaları kullanmadan önce giriş yapın.
 
 ### `POST /api/auth/login`
 
@@ -451,5 +466,8 @@ Uygulamayı başlatmak ve API'leri kullanmak için:
 - E-posta doğrulama için `EMAIL_VERIFICATION_SECRET`.
 - SMTP için `SMTP_SERVER`, `SMTP_LOGIN`, `SMTP_PASS`, `SMTP_PORT`, `MAIL_FROM`.
 
-Tablo ve indeksleri oluşturmak/güncellemek için `python init_db.py` çalıştırın.
+Tablo ve indeksleri oluşturmak veya güncellemek için `python init_db.py`
+çalıştırın. Bu komut `migrations/0001_registration_proof.sql` migration'ını da
+uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
+adresleri yeni bir kod ile kayıt kanıtı almalıdır.
 İlk e-posta doğrulama isteği SMTP sunucusuna erişebilmelidir.

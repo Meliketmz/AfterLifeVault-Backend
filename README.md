@@ -48,8 +48,9 @@ POST /api/auth/email-verification/confirm
 
 Kodlar 1 dakika geçerlidir. Yeni kod gönderme aralığı 1 dakika, doğrulama
 denemesi ise kod başına en fazla 5 kezdir.
-Yeni kullanıcılar için kodlar `EMAIL_VERIFICATION` tablosunda tutulur; doğrulama
-sonrasında kullanıcı kaydı oluşturulabilir.
+Yeni kullanıcılar için kodlar `EMAIL_VERIFICATION` tablosunda tutulur. Kod
+doğrulandığında sunucu aynı e-posta adresiyle kullanılabilen beş dakikalık
+bir kayıt kanıtı döndürür. Sunucu kanıtın yalnızca özetini saklar.
 
 ## Kullanıcı hesabı ve sunucu tarafı veriler
 
@@ -60,7 +61,9 @@ POST /api/auth/register
 POST /api/auth/login
 ```
 
-Kayıt gövdesi `name`, `email` ve en az 12 karakterli `password` alanlarını alır.
+Kayıt gövdesi `name`, `email`, en az 12 karakterli `password` ve doğrulama
+yanıtındaki `registration_proof` alanlarını alır. Hesap kaydı ve kanıt tüketimi
+aynı veri tabanı işleminde tamamlanır.
 Başarılı giriş, `Authorization: Bearer <access_token>` başlığıyla gönderilmesi
 gereken 15 dakikalık JWT döndürür. Parolalar Argon2id ile özetlenerek saklanır;
 JWT imzaları sunucudaki `JWT_SECRET_KEY` ile doğrulanır.
@@ -82,7 +85,24 @@ Tabloları ve gerekli indexleri Neon üzerinde oluşturmak için:
 python init_db.py
 ```
 
-Komut tekrar çalıştırılabilir; mevcut tablolar silinmez.
+Komut temel şemayla birlikte
+[`0001_registration_proof.sql`](./migrations/0001_registration_proof.sql)
+migration'ını uygular. Tekrar çalıştırılabilir ve mevcut tabloları korur.
+
+## Entegrasyon testleri
+
+Test bağımlılıklarını izole bir Python ortamında kurun.
+
+```bash
+pip install -r requirements-test.txt
+python -m unittest discover -s tests -v
+```
+
+Testleri çalıştırmadan önce `AFTERLIFE_TEST_DATABASE_URL` değişkenini
+`127.0.0.1` üzerindeki geçici `afterlife_auth_test` PostgreSQL veritabanına
+yönlendirin. Değişken sağlanmazsa entegrasyon testleri atlanır. Testler geçici
+bir şema ve sentetik hesaplar oluşturur, SMTP gönderimini taklit eder ve
+testler için rastgele anahtarlar üretir.
 
 ## Çalıştırma
 

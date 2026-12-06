@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from database import Database
 
 
@@ -100,7 +102,9 @@ CREATE INDEX IF NOT EXISTS access_code_active_idx
 
 
 def create_schema(database: Database) -> None:
-    """Create the application tables and indexes if they do not exist."""
+    """Create the base schema and apply the registration proof migration."""
+    migration = Path(__file__).with_name("migrations") / "0001_registration_proof.sql"
     with database.connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(SCHEMA_SQL)
+            cursor.execute(migration.read_text(encoding="utf-8"))

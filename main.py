@@ -1,8 +1,12 @@
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from access_code import router as access_code_router
+from auth import register
 from auth import router as auth_router
 from email_verification import router as email_verification_router
 from recipient import router as recipient_router
@@ -14,6 +18,16 @@ app.include_router(access_code_router)
 app.include_router(email_verification_router)
 app.include_router(recipient_router)
 app.include_router(vault_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(
+    request: Request, exc: RequestValidationError,
+) -> JSONResponse:
+    if request.scope.get("endpoint") is not register:
+        return await request_validation_exception_handler(request, exc)
+    details = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(details)})
 
 
 @app.get("/health", include_in_schema=False)

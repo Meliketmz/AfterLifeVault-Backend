@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 
 from database import Database
-from email_verification import normalize_email
+from email_verification import hash_registration_proof, normalize_email
 from security import create_access_token, hash_password, verify_password
 
 
@@ -17,6 +17,7 @@ class RegisterRequest(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=12, max_length=128)
+    registration_proof: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
 
     @field_validator("name")
     @classmethod
@@ -67,23 +68,25 @@ USER_COLUMNS = """
     status_code=status.HTTP_201_CREATED,
 )
 def register(payload: RegisterRequest) -> dict[str, Any]:
-    password_hash = hash_password(payload.password)
     with database.connection() as connection:
         with connection.cursor() as cursor:
+            # Commit proof consumption only if the user insert also succeeds.
             cursor.execute(
                 """
-                SELECT "VerifiedAt"
-                FROM "EMAIL_VERIFICATION"
+                UPDATE "EMAIL_VERIFICATION"
+                SET "RegistrationProofHash" = NULL, "RegistrationProofExpiresAt" = NULL
                 WHERE "Email" = %s
-                FOR UPDATE
+                  AND "VerifiedAt" IS NOT NULL
+                  AND "RegistrationProofHash" = %s
+                  AND "RegistrationProofExpiresAt" > clock_timestamp()
+                RETURNING "Id"
                 """,
-                (payload.email,),
+                (payload.email, hash_registration_proof(payload.registration_proof)),
             )
-            verification = cursor.fetchone()
-            if verification is None or verification["VerifiedAt"] is None:
+            if cursor.fetchone() is None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Kayıt olmadan önce e-posta adresinizi doğrulayın.",
+                    detail="Kayıt kanıtı geçersiz veya süresi dolmuş.",
                 )
 
             cursor.execute(
@@ -93,15 +96,14 @@ def register(payload: RegisterRequest) -> dict[str, Any]:
                 ON CONFLICT DO NOTHING
                 RETURNING {USER_COLUMNS}
                 """,
-                (payload.name, payload.email, password_hash),
+                (payload.name, payload.email, hash_password(payload.password)),
             )
             user = cursor.fetchone()
-
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Bu e-posta adresi zaten kayıtlı.",
-        )
+            if user is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Bu e-posta adresi zaten kayıtlı.",
+                )
     return user
 
 

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
@@ -21,12 +21,13 @@ load_dotenv()
 CODE_LIFETIME = timedelta(minutes=1)
 SEND_COOLDOWN = timedelta(minutes=1)
 MAX_ATTEMPTS = 5
+REGISTRATION_PROOF_LIFETIME = timedelta(minutes=5)
 
 
 def normalize_email(value: str) -> str:
     email = value.strip().lower()
     _, address = parseaddr(email)
-    if not address or "@" not in address or address.startswith("@") or address.endswith("@"):
+    if address != email or "@" not in address or address.startswith("@") or address.endswith("@"):
         raise ValueError("Geçerli bir e-posta adresi girilmelidir.")
     return email
 
@@ -44,6 +45,10 @@ def _hash_code(code: str) -> str:
         code.encode(),
         hashlib.sha256,
     ).hexdigest()
+
+
+def hash_registration_proof(proof: str) -> str:
+    return hashlib.sha256(proof.encode()).hexdigest()
 
 
 class EmailVerificationRequest(BaseModel):
@@ -69,6 +74,10 @@ class EmailVerificationResponse(BaseModel):
     message: str
 
 
+class EmailVerificationConfirmation(EmailVerificationResponse):
+    registration_proof: str
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -87,13 +96,12 @@ def _generic_response() -> EmailVerificationResponse:
 def request_email_verification(
     payload: EmailVerificationRequest,
 ) -> EmailVerificationResponse:
-    now = _utc_now()
     code = f"{secrets.randbelow(1_000_000):06d}"
     with database.connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT "Id", "LastSentAt", "VerifiedAt"
+                SELECT "Id", "LastSentAt", "VerifiedAt", "RegistrationProofExpiresAt"
                 FROM "EMAIL_VERIFICATION"
                 WHERE "Email" = %s
                 FOR UPDATE
@@ -101,8 +109,14 @@ def request_email_verification(
                 (payload.email,),
             )
             verification: dict[str, Any] | None = cursor.fetchone()
+            now = _utc_now()
             if verification is not None and verification["VerifiedAt"] is not None:
-                return _generic_response()
+                proof_expires_at = verification["RegistrationProofExpiresAt"]
+                if proof_expires_at is not None and proof_expires_at > now:
+                    return _generic_response()
+                cursor.execute('SELECT 1 FROM "USER" WHERE lower("Email") = %s', (payload.email,))
+                if cursor.fetchone() is not None:
+                    return _generic_response()
 
             if (
                 verification is not None
@@ -119,6 +133,8 @@ def request_email_verification(
                     INSERT INTO "EMAIL_VERIFICATION"
                         ("Email", "CodeHash", "ExpiresAt", "Attempts", "LastSentAt")
                     VALUES (%s, %s, %s, 0, %s)
+                    ON CONFLICT ("Email") DO NOTHING
+                    RETURNING "Id"
                     """,
                     (
                         payload.email,
@@ -127,6 +143,11 @@ def request_email_verification(
                         now,
                     ),
                 )
+                if cursor.fetchone() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail="Yeni kod göndermek için bir dakika bekleyin.",
+                    )
             else:
                 cursor.execute(
                     """
@@ -135,7 +156,9 @@ def request_email_verification(
                         "ExpiresAt" = %s,
                         "Attempts" = 0,
                         "LastSentAt" = %s,
-                        "VerifiedAt" = NULL
+                        "VerifiedAt" = NULL,
+                        "RegistrationProofHash" = NULL,
+                        "RegistrationProofExpiresAt" = NULL
                     WHERE "Id" = %s
                     """,
                     (
@@ -156,13 +179,13 @@ def request_email_verification(
 
 @router.post(
     "/confirm",
-    response_model=EmailVerificationResponse,
+    response_model=EmailVerificationConfirmation,
 )
 def confirm_email_verification(
     payload: EmailVerificationCode,
-) -> EmailVerificationResponse:
-    now = _utc_now()
-    verification_error = False
+    response: Response,
+) -> EmailVerificationConfirmation:
+    registration_proof = None
     with database.connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -175,9 +198,8 @@ def confirm_email_verification(
                 (payload.email,),
             )
             verification: dict[str, Any] | None = cursor.fetchone()
-            if verification is None or verification["VerifiedAt"] is not None:
-                verification_error = True
-            else:
+            if verification is not None and verification["VerifiedAt"] is None:
+                now = _utc_now()
                 expires_at = verification["ExpiresAt"]
                 attempts = verification["Attempts"]
                 code_hash = verification["CodeHash"]
@@ -198,18 +220,23 @@ def confirm_email_verification(
                         """,
                         (MAX_ATTEMPTS, verification["Id"]),
                     )
-                    verification_error = True
                 else:
+                    registration_proof = secrets.token_urlsafe(32)
                     cursor.execute(
                         """
                         UPDATE "EMAIL_VERIFICATION"
                         SET "VerifiedAt" = %s,
                             "CodeHash" = '',
                             "ExpiresAt" = %s,
-                            "Attempts" = 0
+                            "Attempts" = 0,
+                            "RegistrationProofHash" = %s,
+                            "RegistrationProofExpiresAt" = %s
                         WHERE "Id" = %s
                         """,
-                        (now, now, verification["Id"]),
+                        (
+                            now, now, hash_registration_proof(registration_proof),
+                            now + REGISTRATION_PROOF_LIFETIME, verification["Id"],
+                        ),
                     )
                     cursor.execute(
                         """
@@ -220,7 +247,10 @@ def confirm_email_verification(
                         (payload.email,),
                     )
 
-    if verification_error:
+    if registration_proof is None:
         raise HTTPException(status_code=400, detail="Kod geçersiz.")
 
-    return EmailVerificationResponse(message="E-posta başarıyla doğrulandı.")
+    response.headers["Cache-Control"] = "no-store"
+    return EmailVerificationConfirmation(
+        message="E-posta başarıyla doğrulandı.", registration_proof=registration_proof,
+    )
