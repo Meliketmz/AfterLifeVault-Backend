@@ -39,6 +39,12 @@ EMAIL_VERIFICATION_SECRET="long-random-secret"
 Render üzerinde 587 bağlantısı zaman aşımına uğrarsa Brevo için `SMTP_PORT=2525`
 kullanın; bu port da STARTTLS kullanır.
 
+Render Free üzerinde HTTPS ile e-posta göndermek için `EMAIL_PROVIDER=brevo`,
+`BREVO_API_KEY` ve Brevo'da doğrulanmış gönderen olarak `MAIL_FROM` tanımlayın.
+API anahtarını yalnızca Render Environment ayarlarında saklayın. SMTP varsayılan
+taşıyıcıdır. HTTPS seçildiğinde SMTP ayarları kullanılmaz. Kayıt akışı için
+`EMAIL_VERIFICATION_SECRET` ve giriş için `JWT_SECRET_KEY` ayrıca gereklidir.
+
 ## E-posta doğrulama
 
 ```text

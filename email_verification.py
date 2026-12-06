@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
 from database import Database
-from mail import EmailSender
+from mail import get_email_sender
 
 
 router = APIRouter(prefix="/api/auth/email-verification", tags=["authentication"])
@@ -169,7 +169,7 @@ def request_email_verification(
                     ),
                 )
 
-    EmailSender().send(
+    get_email_sender().send(
         recipients=payload.email,
         subject="E-posta doğrulama kodunuz",
         body=f"Doğrulama kodunuz: {code}\nBu kod 1 dakika geçerlidir.",

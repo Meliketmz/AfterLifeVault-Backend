@@ -91,7 +91,7 @@ class AuthIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.password = secrets.token_urlsafe(24)
         self.outbox = {}
-        sender = patch("email_verification.EmailSender")
+        sender = patch("email_verification.get_email_sender")
         mock_sender = sender.start()
         self.addCleanup(sender.stop)
         mock_sender.return_value.send.side_effect = self.capture_mail

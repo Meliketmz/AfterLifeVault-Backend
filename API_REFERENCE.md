@@ -465,6 +465,8 @@ Uygulamayı başlatmak ve API'leri kullanmak için:
 - `JWT_SECRET_KEY`: en az 32 bayt rastgele gizli anahtar.
 - E-posta doğrulama için `EMAIL_VERIFICATION_SECRET`.
 - SMTP için `SMTP_SERVER`, `SMTP_LOGIN`, `SMTP_PASS`, `SMTP_PORT`, `MAIL_FROM`.
+- HTTPS e-posta gönderimi için `EMAIL_PROVIDER=brevo`, `BREVO_API_KEY` ve
+  doğrulanmış gönderen için `MAIL_FROM`. Bu modda SMTP değişkenleri kullanılmaz.
 
 Tablo ve indeksleri oluşturmak veya güncellemek için `python init_db.py`
 çalıştırın. Bu komut `migrations/0001_registration_proof.sql` migration'ını da

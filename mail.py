@@ -1,3 +1,5 @@
+import http.client
+import json
 import os
 import smtplib
 import ssl
@@ -100,3 +102,56 @@ class EmailSender:
                 f"SMTP sunucusuna bağlanırken zaman aşımı: {self.server}:{self.port}. "
                 "SMTP_PORT değerini ve Render ağ erişimini kontrol edin."
             ) from error
+
+
+class BrevoEmailSender:
+    def __init__(self) -> None:
+        self._api_key = os.getenv("BREVO_API_KEY")
+        self._from_address = os.getenv("MAIL_FROM")
+        if not self._api_key or not self._from_address:
+            raise RuntimeError("Brevo için BREVO_API_KEY ve MAIL_FROM tanımlanmalıdır.")
+
+    def send(
+        self,
+        *,
+        recipients: str | Sequence[str],
+        subject: str,
+        body: str,
+        html: bool = False,
+        sender: str | None = None,
+    ) -> None:
+        addresses = [recipients] if isinstance(recipients, str) else recipients
+        addresses = [address.strip() for address in addresses if address.strip()]
+        if not addresses or not subject.strip() or not body:
+            raise ValueError("Alıcı, konu ve içerik zorunludur.")
+
+        payload = json.dumps({
+            "sender": {"email": sender or self._from_address},
+            "to": [{"email": address} for address in addresses],
+            "subject": subject.strip(),
+            "htmlContent" if html else "textContent": body,
+        }).encode("utf-8")
+        connection = http.client.HTTPSConnection("api.brevo.com", timeout=10)
+        try:
+            connection.request("POST", "/v3/smtp/email", body=payload, headers={
+                "api-key": self._api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            })
+            with connection.getresponse() as response:
+                if response.status != 201:
+                    raise RuntimeError("E-posta sağlayıcısı gönderimi kabul etmedi.")
+        except (OSError, http.client.HTTPException, ValueError):
+            # Sağlayıcı yanıtını, API anahtarını veya e-posta içeriğini günlüğe taşıma.
+            raise RuntimeError("E-posta sağlayıcısına ulaşılamadı.") from None
+        finally:
+            connection.close()
+
+
+def get_email_sender() -> EmailSender | BrevoEmailSender:
+    provider = os.getenv("EMAIL_PROVIDER", "smtp").strip().lower()
+    if provider == "smtp":
+        return EmailSender()
+    if provider == "brevo":
+        return BrevoEmailSender()
+    raise RuntimeError("EMAIL_PROVIDER smtp veya brevo olmalıdır.")
