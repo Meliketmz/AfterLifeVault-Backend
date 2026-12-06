@@ -1,9 +1,10 @@
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database import Database
+from security import get_current_user_id
 
 
 router = APIRouter(prefix="/api/vault-items", tags=["vault"])
@@ -11,7 +12,6 @@ database = Database()
 
 
 class VaultItemCreate(BaseModel):
-    owner_user_id: UUID
     title: str = Field(min_length=1, max_length=255)
     type: str = Field(min_length=1, max_length=50)
     content: str = Field(min_length=1)
@@ -60,21 +60,15 @@ VAULT_ITEM_COLUMNS = """
 """
 
 
-def _ensure_owner_exists(owner_user_id: UUID) -> None:
-    if database.fetch_one(
-        'SELECT 1 FROM "USER" WHERE "Id" = %s',
-        (owner_user_id,),
-    ) is None:
-        raise HTTPException(status_code=404, detail="Sahip kullanıcı bulunamadı.")
-
-
 @router.post(
     "",
     response_model=VaultItemResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_vault_item(payload: VaultItemCreate) -> dict:
-    _ensure_owner_exists(payload.owner_user_id)
+def create_vault_item(
+    payload: VaultItemCreate,
+    owner_user_id: UUID = Depends(get_current_user_id),
+) -> dict:
     item = database.execute_returning(
         f"""
         INSERT INTO "VAULT_ITEM"
@@ -83,7 +77,7 @@ def create_vault_item(payload: VaultItemCreate) -> dict:
         RETURNING {VAULT_ITEM_COLUMNS}
         """,
         (
-            payload.owner_user_id,
+            owner_user_id,
             payload.title.strip(),
             payload.type.strip(),
             payload.content,
@@ -97,7 +91,7 @@ def create_vault_item(payload: VaultItemCreate) -> dict:
 
 @router.get("", response_model=list[VaultItemResponse])
 def list_vault_items(
-    owner_user_id: UUID = Query(..., description="Vault sahibinin kullanıcı ID'si"),
+    owner_user_id: UUID = Depends(get_current_user_id),
 ) -> list[dict]:
     return database.fetch_all(
         f"""
@@ -113,7 +107,7 @@ def list_vault_items(
 @router.get("/{item_id}", response_model=VaultItemResponse)
 def get_vault_item(
     item_id: UUID,
-    owner_user_id: UUID = Query(..., description="Vault sahibinin kullanıcı ID'si"),
+    owner_user_id: UUID = Depends(get_current_user_id),
 ) -> dict:
     item = database.fetch_one(
         f"""
@@ -132,7 +126,7 @@ def get_vault_item(
 def update_vault_item(
     item_id: UUID,
     payload: VaultItemUpdate,
-    owner_user_id: UUID = Query(..., description="Vault sahibinin kullanıcı ID'si"),
+    owner_user_id: UUID = Depends(get_current_user_id),
 ) -> dict:
     item = database.execute_returning(
         f"""
@@ -158,7 +152,7 @@ def update_vault_item(
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_vault_item(
     item_id: UUID,
-    owner_user_id: UUID = Query(..., description="Vault sahibinin kullanıcı ID'si"),
+    owner_user_id: UUID = Depends(get_current_user_id),
 ) -> None:
     item = database.execute_returning(
         'DELETE FROM "VAULT_ITEM" '

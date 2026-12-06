@@ -17,9 +17,12 @@ pip install -r requirements.txt
 ```env
 DATABASE_URL_POOLED="postgresql://..."
 DATABASE_URL="postgresql://..."
+JWT_SECRET_KEY="32-bayttan-uzun-rastgele-bir-anahtar"
 ```
 
 `DATABASE_URL_POOLED` varsa öncelikli olarak kullanılır.
+JWT anahtarı için üretimde en az 32 baytlık rastgele bir değer kullanın ve
+`.env` dosyasını sürüm kontrolüne eklemeyin. Erişim tokenları 15 dakika geçerlidir.
 
 Mail gönderimi için SMTP bilgilerini de ekleyin:
 
@@ -48,6 +51,29 @@ denemesi ise kod başına en fazla 5 kezdir.
 Yeni kullanıcılar için kodlar `EMAIL_VERIFICATION` tablosunda tutulur; doğrulama
 sonrasında kullanıcı kaydı oluşturulabilir.
 
+## Kullanıcı hesabı ve sunucu tarafı veriler
+
+Kayıt öncesinde e-posta doğrulanmalıdır. Doğrulama sonrasında:
+
+```text
+POST /api/auth/register
+POST /api/auth/login
+```
+
+Kayıt gövdesi `name`, `email` ve en az 12 karakterli `password` alanlarını alır.
+Başarılı giriş, `Authorization: Bearer <access_token>` başlığıyla gönderilmesi
+gereken 15 dakikalık JWT döndürür. Parolalar Argon2id ile özetlenerek saklanır;
+JWT imzaları sunucudaki `JWT_SECRET_KEY` ile doğrulanır.
+
+Vault kayıtları PostgreSQL'de tutulur. Vault, alıcı ve erişim kodu uç noktaları
+kimlik doğrulama gerektirir ve yalnızca giriş yapan kullanıcının kendi kayıtlarına
+erişmesine izin verir. `owner_user_id` ve `recipient_id` sorgu parametreleri yerine
+kimlik doğrulanmış JWT kullanılır.
+
+Şema güncellemesi mevcut vault kayıtlarını korur. Daha önce oluşturulmuş ve sahibi
+atanmamış `RECIPIENT` kayıtları otomatik olarak bir kullanıcıya bağlanamaz; bu
+kayıtlar yeni sahiplik denetiminden geçemez ve ayrıca güvenli biçimde taşınmalıdır.
+
 ## Veritabanını oluşturma
 
 Tabloları ve gerekli indexleri Neon üzerinde oluşturmak için:
@@ -67,11 +93,13 @@ uvicorn main:app --reload
 API: <http://127.0.0.1:8000/api/hello>  
 Swagger dokümantasyonu: <http://127.0.0.1:8000/docs>
 
-Vault CRUD endpointleri `/api/vault-items` altında bulunur. Listeleme, görüntüleme,
-güncelleme ve silme işlemlerinde `owner_user_id` query parametresi zorunludur.
+Vault CRUD endpointleri `/api/vault-items` altında bulunur; kayıt oluştururken
+`title`, `type`, `content` ve isteğe bağlı `status` gönderilir. Kaydın sahibi
+JWT'den belirlenir, istemciden kullanıcı ID'si alınmaz.
 
-Access Code CRUD endpointleri `/api/access-codes` altında bulunur. Listeleme,
-görüntüleme, güncelleme ve silme işlemlerinde `recipient_id` query parametresi
-zorunludur. `code_hash` API yanıtlarında döndürülmez.
+Alıcılar `/api/recipients` üzerinden yönetilir. Access Code işlemleri
+`/api/access-codes` altındadır; her alıcı ve erişim kodu işleminde sahiplik JWT
+üzerinden denetlenir. `code_hash` API yanıtlarında döndürülmez.
 
-Uygulama, bulunamayan kaynaklar için `404`, yetkisiz erişimler için `403` durum kodu ve JSON yanıt döndürür.
+Uygulama, bulunamayan kaynaklar için `404`, kimlik doğrulama gerektiren isteklerde
+geçersiz veya eksik JWT için `401` yanıtı döndürür.

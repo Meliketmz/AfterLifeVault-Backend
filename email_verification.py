@@ -23,7 +23,7 @@ SEND_COOLDOWN = timedelta(minutes=1)
 MAX_ATTEMPTS = 5
 
 
-def _validate_email(value: str) -> str:
+def normalize_email(value: str) -> str:
     email = value.strip().lower()
     _, address = parseaddr(email)
     if not address or "@" not in address or address.startswith("@") or address.endswith("@"):
@@ -52,7 +52,7 @@ class EmailVerificationRequest(BaseModel):
     @field_validator("email")
     @classmethod
     def validate_email(cls, value: str) -> str:
-        return _validate_email(value)
+        return normalize_email(value)
 
 
 class EmailVerificationCode(BaseModel):
@@ -62,7 +62,7 @@ class EmailVerificationCode(BaseModel):
     @field_validator("email")
     @classmethod
     def validate_email(cls, value: str) -> str:
-        return _validate_email(value)
+        return normalize_email(value)
 
 
 class EmailVerificationResponse(BaseModel):

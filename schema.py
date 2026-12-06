@@ -24,6 +24,12 @@ ALTER TABLE "USER"
 ALTER TABLE "USER"
     ADD COLUMN IF NOT EXISTS "EmailVerificationLastSentAt" TIMESTAMPTZ;
 
+ALTER TABLE "USER"
+    ADD COLUMN IF NOT EXISTS "PasswordHash" TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS user_email_lower_unique_idx
+    ON "USER" (lower("Email"));
+
 CREATE TABLE IF NOT EXISTS "EMAIL_VERIFICATION" (
     "Id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     "Email" VARCHAR(320) NOT NULL UNIQUE,
@@ -36,10 +42,17 @@ CREATE TABLE IF NOT EXISTS "EMAIL_VERIFICATION" (
 
 CREATE TABLE IF NOT EXISTS "RECIPIENT" (
     "Id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    "OwnerUserId" UUID NOT NULL,
     "Name" VARCHAR(150) NOT NULL,
     "Email" VARCHAR(320) NOT NULL,
+    CONSTRAINT recipient_owner_fk
+        FOREIGN KEY ("OwnerUserId") REFERENCES "USER" ("Id") ON DELETE CASCADE,
     CONSTRAINT recipient_email_not_blank CHECK (btrim("Email") <> '')
 );
+
+ALTER TABLE "RECIPIENT"
+    ADD COLUMN IF NOT EXISTS "OwnerUserId" UUID
+    REFERENCES "USER" ("Id") ON DELETE CASCADE;
 
 CREATE TABLE IF NOT EXISTS "VAULT_ITEM" (
     "Id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -74,6 +87,9 @@ CREATE TABLE IF NOT EXISTS "ACCESS_CODE" (
 
 CREATE INDEX IF NOT EXISTS vault_item_owner_idx
     ON "VAULT_ITEM" ("OwnerUserId");
+
+CREATE INDEX IF NOT EXISTS recipient_owner_idx
+    ON "RECIPIENT" ("OwnerUserId");
 
 CREATE INDEX IF NOT EXISTS access_code_recipient_idx
     ON "ACCESS_CODE" ("RecipientId");
