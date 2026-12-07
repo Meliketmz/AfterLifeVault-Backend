@@ -1,3 +1,5 @@
+from enum import Enum
+from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -6,12 +8,47 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from email_verification import normalize_email
 
 PERSON_COLUMNS = '"Id" AS id, "Name" AS name, "Email" AS email'
+INVITE_MAX_ATTEMPTS = 5
+
+
+class PersonRole(str, Enum):
+    TRUSTED_CONTACT = "trusted-contacts"
+    RECIPIENT = "recipients"
+
+    @property
+    def table(self) -> str:
+        return "TRUSTED_CONTACT" if self == PersonRole.TRUSTED_CONTACT else "RECIPIENT"
+
+    @property
+    def invite_column(self) -> str:
+        return "TrustedContactId" if self == PersonRole.TRUSTED_CONTACT else "RecipientId"
+
+
+def person_columns(role: PersonRole) -> str:
+    return PERSON_COLUMNS + f''', COALESCE((
+        SELECT CASE
+            WHEN i."VerifiedAt" IS NOT NULL THEN 'verified'
+            WHEN i."ExpiresAt" > now() AND i."Attempts" < {INVITE_MAX_ATTEMPTS} THEN 'pending'
+            ELSE 'draft'
+        END FROM "PERSON_INVITATION" i
+        WHERE i."{role.invite_column}" = "{role.table}"."Id"
+          AND i."OwnerUserId" = "{role.table}"."OwnerUserId"
+          AND i."Email" = lower(btrim("{role.table}"."Email"))
+    ), 'draft') AS status'''
+
+
+def clear_person_invite(cursor, role: PersonRole, owner_id: UUID, person_id: UUID) -> None:
+    cursor.execute(
+        f'DELETE FROM "PERSON_INVITATION" WHERE "OwnerUserId" = %s AND "{role.invite_column}" = %s',
+        (owner_id, person_id),
+    )
 
 
 class PersonResponse(BaseModel):
     id: UUID
     name: str
     email: str
+    status: Literal["draft", "pending", "verified"] = "draft"
 
 
 class PersonWrite(BaseModel):

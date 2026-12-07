@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -37,6 +38,7 @@ def seed_accounts(directory: Path) -> Path:
         "PYTHON_DOTENV_DISABLED": "1",
         "DATABASE_URL_POOLED": make_conninfo(dsn, options=f"-c search_path={schema}"),
         "JWT_SECRET_KEY": secrets.token_urlsafe(32),
+        "EMAIL_VERIFICATION_SECRET": secrets.token_urlsafe(32),
     })
 
     from database import Database
@@ -60,6 +62,45 @@ def seed_accounts(directory: Path) -> Path:
     fixture = directory / "fixture.json"
     fixture.write_text(json.dumps(accounts), encoding="utf-8")
     return fixture
+
+
+def prepare_invitation_test(account: dict) -> dict:
+    from fastapi.testclient import TestClient
+    from main import app
+    import email_verification
+    import person_invitation
+
+    outbox = []
+
+    class TestSender:
+        def send(self, *, recipients, subject, body):
+            if not recipients.endswith("@example.test"):
+                raise ValueError("Only synthetic test addresses are allowed.")
+            outbox.append(body)
+
+    sender = TestSender()
+    person_invitation.get_email_sender = lambda: sender
+    email_verification.get_email_sender = lambda: sender
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json=account)
+        login.raise_for_status()
+        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+        contact = client.post(
+            "/api/trusted-contacts", headers=headers,
+            json={"name": "Sentetik davet vekili", "email": f"{uuid4()}@example.test"},
+        )
+        contact.raise_for_status()
+        recipient = client.post(
+            "/api/recipients", headers=headers,
+            json={"name": "Sentetik davet alıcısı", "email": f"{uuid4()}@example.test"},
+        )
+        recipient.raise_for_status()
+        person_id = contact.json()["id"]
+        client.post(f"/api/person-invitations/trusted-contacts/{person_id}", headers=headers).raise_for_status()
+    return {
+        "invitation_id": re.search(r"Davet kimliği: ([0-9a-f-]{36})", outbox[0])[1],
+        "code": re.search(r"Doğrulama kodu: ([0-9]{6})", outbox[0])[1],
+    }
 
 
 def make_certificate(directory: Path) -> tuple[Path, Path]:
@@ -90,6 +131,8 @@ def main() -> None:
     from vault_recovery import encrypted_vault_available
 
     app.dependency_overrides[encrypted_vault_available] = lambda: True
+    accounts = json.loads(fixture.read_text(encoding="utf-8"))
+    invitation = prepare_invitation_test(accounts[1]) if os.getenv("AFTERLIFE_PERSON_INVITATION_FIXTURE") == "1" else None
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -98,7 +141,8 @@ def main() -> None:
         ready.write_text(json.dumps({
             "origin": f"https://127.0.0.1:{port}",
             "certificate": str(cert),
-            "accounts": json.loads(fixture.read_text(encoding="utf-8")),
+            "accounts": accounts,
+            "invitation": invitation,
         }), encoding="utf-8")
         fixture.unlink()
         config = uvicorn.Config(app, ssl_certfile=str(cert), ssl_keyfile=str(private_key), access_log=False)

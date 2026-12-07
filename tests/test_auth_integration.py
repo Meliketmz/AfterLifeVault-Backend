@@ -90,7 +90,7 @@ class AuthIntegrationTests(unittest.TestCase):
             test_database.close()
         for name in (
             "auth", "email_verification", "security", "vault", "vault_recovery", "recipient",
-            "access_code", "trusted_contact", "recipient_assignment",
+            "access_code", "trusted_contact", "recipient_assignment", "person_invitation",
         ):
             cls.addClassCleanup(importlib.import_module(name).database.close)
         cls.client = TestClient(app)

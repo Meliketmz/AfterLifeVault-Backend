@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from database import Database
-from people import PERSON_COLUMNS, PersonResponse, PersonWrite, lock_owner
+from people import PersonResponse, PersonRole, PersonWrite, clear_person_invite, lock_owner, person_columns
 from security import get_current_user_id
 
 
@@ -13,6 +13,8 @@ database = Database()
 
 
 EMAIL_MATCH = '"OwnerUserId" = %s AND lower(btrim("Email")) = %s'
+ROLE = PersonRole.RECIPIENT
+RECIPIENT_COLUMNS = person_columns(ROLE)
 
 
 @router.post("", response_model=PersonResponse, status_code=status.HTTP_201_CREATED)
@@ -23,7 +25,7 @@ def create_recipient(
     with database.connection() as connection, connection.cursor() as cursor:
         lock_owner(cursor, owner_user_id)
         cursor.execute(
-            f'SELECT {PERSON_COLUMNS} FROM "RECIPIENT" WHERE {EMAIL_MATCH} ORDER BY "Id" LIMIT 2',
+            f'SELECT {RECIPIENT_COLUMNS} FROM "RECIPIENT" WHERE {EMAIL_MATCH} ORDER BY "Id" LIMIT 2',
             (owner_user_id, payload.email),
         )
         existing = cursor.fetchall()
@@ -33,7 +35,7 @@ def create_recipient(
             response.status_code = 200
             return existing[0]
         cursor.execute(
-            f'INSERT INTO "RECIPIENT" ("OwnerUserId", "Name", "Email") VALUES (%s, %s, %s) RETURNING {PERSON_COLUMNS}',
+            f'INSERT INTO "RECIPIENT" ("OwnerUserId", "Name", "Email") VALUES (%s, %s, %s) RETURNING {RECIPIENT_COLUMNS}',
             (owner_user_id, payload.name, payload.email),
         )
         return cursor.fetchone()
@@ -45,7 +47,7 @@ def list_recipients(
 ) -> list[dict[str, Any]]:
     return database.fetch_all(
         f"""
-        SELECT {PERSON_COLUMNS}
+        SELECT {RECIPIENT_COLUMNS}
         FROM "RECIPIENT"
         WHERE "OwnerUserId" = %s
         ORDER BY "Name", "Id"
@@ -61,7 +63,7 @@ def get_recipient(
 ) -> dict[str, Any]:
     recipient = database.fetch_one(
         f"""
-        SELECT {PERSON_COLUMNS}
+        SELECT {RECIPIENT_COLUMNS}
         FROM "RECIPIENT"
         WHERE "Id" = %s AND "OwnerUserId" = %s
         """,
@@ -100,9 +102,10 @@ def update_recipient(
             )
             if cursor.fetchone():
                 raise HTTPException(status_code=409, detail="Bağlı kayıtları kaldırmadan alıcının adresi değiştirilemez.")
+            clear_person_invite(cursor, ROLE, owner_user_id, recipient_id)
         cursor.execute(
             f'UPDATE "RECIPIENT" SET "Name" = %s, "Email" = %s WHERE "Id" = %s AND "OwnerUserId" = %s '
-            f'RETURNING {PERSON_COLUMNS}', (payload.name, payload.email, recipient_id, owner_user_id),
+            f'RETURNING {RECIPIENT_COLUMNS}', (payload.name, payload.email, recipient_id, owner_user_id),
         )
         return cursor.fetchone()
 

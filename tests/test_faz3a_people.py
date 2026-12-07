@@ -5,10 +5,11 @@ Requires AFTERLIFE_TEST_DATABASE_URL pointing to disposable localhost
 'afterlife_auth_test' database; NEVER a live database.
 """
 import os
+import re
 import secrets
 from contextlib import ExitStack
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 from unittest.mock import patch
 
 import psycopg
@@ -38,12 +39,14 @@ def environment():
             with patch.dict(os.environ, {
                 "DATABASE_URL_POOLED": safe_dsn, "PYTHON_DOTENV_DISABLED": "1",
                 "JWT_SECRET_KEY": secrets.token_urlsafe(32),
+                "EMAIL_VERIFICATION_SECRET": secrets.token_urlsafe(32),
             }):
                 import main
                 import recipient
                 import trusted_contact
                 import recipient_assignment
                 import access_code
+                import person_invitation
                 from database import Database
                 from schema import create_schema
                 import security
@@ -64,7 +67,7 @@ def environment():
                             kwargs["headers"] = {"Authorization": f"Bearer {tokens[current['id']]}"}
                         return super().request(*args, **kwargs)
 
-                modules = (recipient, trusted_contact, recipient_assignment, access_code, security)
+                modules = (recipient, trusted_contact, recipient_assignment, access_code, person_invitation, security)
                 with ExitStack() as stack:
                     for module in modules:
                         stack.enter_context(patch.object(module, "database", db))
@@ -215,3 +218,113 @@ def test_0004_rollback_preserves_preexisting_rows(environment):
         assert cur.fetchone()["absent"]
         cur.execute('SELECT count(*) AS n FROM "RECIPIENT" WHERE "OwnerUserId" = %s', (owner,))
         assert cur.fetchone()["n"] == 2
+
+
+@pytest.fixture
+def invitation_mail():
+    with patch("person_invitation.get_email_sender") as factory:
+        yield factory.return_value.send
+
+
+def new_invitee(client, role, email=None):
+    address = email or f"{uuid4()}@example.test"
+    response = client.post(f"/api/{role}", json={"name": "Sentetik davet kişisi", "email": address})
+    assert response.status_code == 201
+    assert response.json()["status"] == "draft"
+    return response.json()["id"], address
+
+
+def sent_proof(invitation_mail):
+    email = invitation_mail.call_args.kwargs
+    body = email["body"]
+    return {"invitation_id": re.search(r"Davet kimliği: ([a-f0-9-]{36})", body)[1],
+            "code": re.search(r"Doğrulama kodu: ([0-9]{6})", body)[1]}
+
+
+@pytest.mark.parametrize("role", ["trusted-contacts", "recipients"])
+def test_invitation_verifies_own_person_once_without_an_owner_token(environment, invitation_mail, role):
+    client, db, current, owner_a, owner_b = environment
+    person, email = new_invitee(client, role)
+    path = f"/api/person-invitations/{role}/{person}"
+    current["id"] = owner_b
+    try:
+        assert client.post(path).status_code == 404
+        assert not invitation_mail.called
+    finally:
+        current["id"] = owner_a
+    assert client.post(path, headers={}).status_code == 401
+    assert client.post(path).status_code == 204
+    assert invitation_mail.call_args.kwargs["recipients"] == email
+    proof = sent_proof(invitation_mail)
+    assert client.post(path).status_code == 429
+    assert next(p for p in client.get(f"/api/{role}").json() if p["id"] == person)["status"] == "pending"
+    with db.connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT "CodeHash" AS hash FROM "PERSON_INVITATION" WHERE "Id"=%s', (UUID(proof["invitation_id"]),))
+        digest = cur.fetchone()["hash"]
+        assert len(digest) == 64 and digest != proof["code"]
+    verified = client.post("/api/person-invitations/verify", json=proof, headers={})
+    assert verified.status_code == 204 and not verified.content
+    assert client.post("/api/person-invitations/verify", json=proof, headers={}).status_code == 400
+    assert client.post(path).status_code == 409
+    assert next(p for p in client.get(f"/api/{role}").json() if p["id"] == person)["status"] == "verified"
+    with db.connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT "CodeHash" IS NULL AS cleared FROM "PERSON_INVITATION" WHERE "Id"=%s',
+                    (UUID(proof["invitation_id"]),))
+        assert cur.fetchone()["cleared"]
+
+
+def test_invitation_failures_expiry_attempts_resend_and_address_change(environment, invitation_mail):
+    client, db, _, _, _ = environment
+    role = "recipients"
+    person, _ = new_invitee(client, role)
+    path = f"/api/person-invitations/{role}/{person}"
+    verify = "/api/person-invitations/verify"
+
+    invitation_mail.side_effect = RuntimeError("synthetic provider failure")
+    assert client.post(path).status_code == 503
+    assert client.get(f"/api/{role}/{person}").json()["status"] == "draft"
+    invitation_mail.side_effect = None
+    assert client.post(path).status_code == 204
+    original = sent_proof(invitation_mail)
+    bad = "000001" if original["code"] == "000000" else "000000"
+    for _ in range(5):
+        assert client.post(verify, json={**original, "code": bad}, headers={}).status_code == 400
+    assert client.post(verify, json=original, headers={}).status_code == 400
+    assert client.get(f"/api/{role}/{person}").json()["status"] == "draft"
+
+    def age_invitation():
+        with db.connection() as conn, conn.cursor() as cur:
+            cur.execute('''UPDATE "PERSON_INVITATION"
+                SET "SentAt" = now() - interval '6 minutes', "ExpiresAt" = now() - interval '1 minute'
+                WHERE "RecipientId" = %s''', (person,))
+
+    age_invitation()
+    assert client.post(path).status_code == 204
+    expired = sent_proof(invitation_mail)
+    assert expired["invitation_id"] != original["invitation_id"]
+    assert client.post(verify, json=original, headers={}).status_code == 400
+    age_invitation()
+    assert client.post(verify, json=expired, headers={}).status_code == 400
+    assert client.post(path).status_code == 204
+    current = sent_proof(invitation_mail)
+    update = client.put(f"/api/{role}/{person}", json={"name": "Yeni adres", "email": f"{uuid4()}@example.test"})
+    assert update.json()["status"] == "draft"
+    assert client.post(verify, json=current, headers={}).status_code == 400
+    malformed = client.post(verify, json={**current, "code": "private-marker"}, headers={})
+    assert malformed.status_code == 422 and "private-marker" not in malformed.text
+
+
+def test_same_email_has_independent_role_invitations(environment, invitation_mail):
+    client, _, _, _, _ = environment
+    contact, email = new_invitee(client, "trusted-contacts")
+    recipient, _ = new_invitee(client, "recipients", email)
+    send = "/api/person-invitations"
+    with patch("person_invitation.secrets.randbelow", side_effect=[123, 456]):
+        assert client.post(f"{send}/trusted-contacts/{contact}").status_code == 204
+        for_contact = sent_proof(invitation_mail)
+        assert client.post(f"{send}/recipients/{recipient}").status_code == 204
+        for_recipient = sent_proof(invitation_mail)
+    assert client.post(f"{send}/verify", headers={}, json={**for_recipient, "code": for_contact["code"]}).status_code == 400
+    assert client.post(f"{send}/verify", headers={}, json=for_contact).status_code == 204
+    assert client.get(f"/api/recipients/{recipient}").json()["status"] == "pending"
+    assert client.post(f"{send}/verify", headers={}, json=for_recipient).status_code == 204

@@ -375,11 +375,33 @@ ile döndürür. Aynı adres farklı adla kullanılırsa `409` döner.
 
 Vekil, hareketsizlik onayı için seçilen kişidir. Alıcı, bir emanete
 açıkça atanabilen kişidir. Aynı e-posta ayrı rol kayıtlarında bulunabilir.
-Davet gönderimi, doğrulanmış durum ve onay işlemleri bu fazda yoktur.
-Sonraki fazda süreli, tek kullanımlık, özet olarak saklanan davet
-kanıtının belirli kişi ve role bağlanması gerekir. Onaylar yalnızca
-doğrulanmış vekilden, belirli bir olay için ve tekrar onayı önleyen
-benzersiz bir ilişkiyle kabul edilmelidir.
+Davet ve doğrulama ile vekil ve alıcı yanıtlarında `draft`, `pending`
+veya `verified` döner. Onay akışı bu fazın dışındadır.
+
+### Vekil ve alıcı davetleri
+
+| Yöntem ve yol | Kimlik doğrulama | Başarılı yanıt |
+| --- | --- | --- |
+| `POST /api/person-invitations/{role}/{person_id}` | İlgili hesabın sahibi JWT’si | `204` |
+| `POST /api/person-invitations/verify` | E-postadaki davet kimliği ve kod | `204` |
+
+Gönderme rolü `trusted-contacts` veya `recipients` değeridir. Gönderme gövde
+almaz. Başka hesaba ait kayıt `404`, aynı kişi için bir dakika içinde yeniden
+gönderme `429`, zaten doğrulanmış kişi `409`, sağlayıcı hatası `503` alır.
+E-posta adresi sahiplik denetimiyle bulunan kişi kaydından alınır.
+
+Doğrulama gövdesi `invitation_id` (UUID) ve `code` (altı ASCII rakamı)
+alanlarını taşır. Kod 5 dakika geçerli ve tek kullanımlıktır. En fazla 5
+yanlış deneme kabul edilir. Yeniden gönderim önceki davet kimliğini
+geçersiz kılar. Kod, hesap, kişi, rol ve e-posta kimliklerine bağlı HMAC
+olarak saklanır. Başarılı doğrulama kod özetini siler ve oturum oluşturmaz.
+Geçersiz, kullanılmış veya süresi geçmiş davetlerin tamamı `400` alır.
+
+`0005_person_invitations.sql` daveti hesap ve tek bir kişi kaydına
+yabancı anahtarla bağlar. Kişi silinince veya adresi değiştirilince eski
+davet ve doğrulama geçersiz olur. E-posta gönderimi mevcut Brevo/SMTP
+sağlayıcısını kullanır. Gönderim sağlayıcı tarafından kabul edilene kadar
+kişi taslakta kalır. Bu doğrulama emanet erişimi veya onay yetkisi vermez.
 
 ## Alıcılar
 
@@ -554,6 +576,7 @@ Uygulamayı başlatmak ve API'leri kullanmak için:
   doğrulanmış gönderen için `MAIL_FROM`. Bu modda SMTP değişkenleri kullanılmaz.
 
 Tablo ve indeksleri oluşturmak veya güncellemek için `python init_db.py`
-çalıştırın. Komut kayıt kanıtı, şifreli emanet ve kurtarma migration dosyalarını uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
+çalıştırın. Komut kayıt kanıtı, şifreli emanet, kurtarma, atama ve davet
+migration dosyalarını uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
 adresleri yeni bir kod ile kayıt kanıtı almalıdır.
 İlk e-posta doğrulama isteği SMTP sunucusuna erişebilmelidir.

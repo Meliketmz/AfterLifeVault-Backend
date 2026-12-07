@@ -10,6 +10,7 @@ from auth import register
 from auth import router as auth_router
 from email_verification import router as email_verification_router
 from recipient import router as recipient_router
+from person_invitation import router as person_invitation_router
 from recipient_assignment import router as recipient_assignment_router
 from trusted_contact import router as trusted_contact_router
 from vault import create_vault_item, update_vault_item
@@ -22,6 +23,7 @@ app.include_router(auth_router)
 app.include_router(access_code_router)
 app.include_router(email_verification_router)
 app.include_router(recipient_router)
+app.include_router(person_invitation_router)
 app.include_router(recipient_assignment_router)
 app.include_router(trusted_contact_router)
 app.include_router(vault_router)
@@ -37,7 +39,8 @@ async def validation_error_handler(
         return JSONResponse(status_code=422, content={"detail": "Geçersiz şifreli emanet isteği."})
     if any(
         request.url.path == path or request.url.path.startswith(path + "/")
-        for path in ("/api/trusted-contacts", "/api/recipients", "/api/recipient-assignments", "/api/access-codes")
+        for path in ("/api/trusted-contacts", "/api/recipients", "/api/recipient-assignments", "/api/access-codes",
+                     "/api/person-invitations")
     ):
         return JSONResponse(status_code=422, content={"detail": "Geçersiz kişi veya atama isteği."})
     if endpoint is not register:
