@@ -40,6 +40,12 @@
    runner argümanlarını yalnızca `fixture-ready.json` içindeki sentetik
    fixture'dan sağlayın. Harness portunu ADB reverse ile eşleyin. Test sertifikası
    yalnızca instrumentation süresince güvenilir olur ve test sonunda sıfırlanır.
+   Aynı `releasesOnlyPreparedTextToBoundRecipientAfterBothApprovals` testi sentetik
+   PDF/JPEG/MP4 dosyalarını şifreli chunk’larla yükler, alıcı zarflarını hazırlar ve
+   onaylardan sonra gerçek Android Keystore anahtarıyla açar. Android dosya seçimi
+   signature/uzantı/boyut kontrolünü ayrı doğrulamak için
+   `VaultFileSelectionDeviceTest` de çalıştırın. Bu testlerde gerçek dosya veya
+   gerçek e-posta kullanılmaz.
 6. Provadan sonra test sunucusunu ve geçici veritabanını durdurun.
    Sadece provaya ait uygulamayı, ADB eşlemesini ve geçici klasörü silin.
    Sertifika özel anahtarını ve sentetik hesap dosyasını çıktı veya

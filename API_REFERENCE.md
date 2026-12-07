@@ -633,3 +633,24 @@ Alıcı anahtarı tek cihaza bağlıdır. Anahtar kaybolursa mevcut zarf açıla
 eski alıcı bağını kaldırıp yeni davet, cihaz anahtarı ve zarf hazırlayabilir. Olay sırasında anahtar değişimi yoktur.
 Hazırlanmış zarfı olan emanet düzenlenmeden önce ilgili atamalar kaldırılır, güncellemeden sonra yeni zarflar hazırlanır.
 Aktiflik bildirimi veya atama iptali sonraki erişimleri kapatabilir. Alıcının önceden çözdüğü içerik geri alınamaz.
+
+## Şifreli dosya emanetleri (FAZ 6A)
+
+Dosya emanetleri mevcut `VAULT_ITEM` ve alıcı atama/zarf akışını kullanır (`Type=encrypted_file`). Başlık,
+dosya adı, MIME türü, gerçek byte sayısı ve chunk sayısı yalnızca alv1 AES-GCM manifestinde bulunur; sunucudaki
+`Title` sabit ve genel değerdir. Parçalar `vault_file_chunk` tablosunda `BYTEA` olarak şifreli saklanır.
+Bu MVP için ayrıca nesne deposu yoktur; PostgreSQL kalıcı dosya deposudur, Render uygulama dosya sistemi değildir.
+
+| Uç | Yetki ve veri |
+| --- | --- |
+| `POST /api/vault-files/uploads` | Sahip JWT’si. `{item_id, content, transfer_size_bytes}`; `content` alv1 ile şifrelenmiş manifesttir. Aktarım boyutu gerçek boyuta değil 256 KiB’ye yuvarlanmış boyuta eşittir. `upload_id`, `chunk_size=262144`, `chunk_count` döner. |
+| `PUT /api/vault-files/uploads/{upload_id}/chunks/{index}` | Sahip JWT’si. Tek bir tam boy `application/octet-stream` ciphertext chunk’ı. Sıralı, tekrar gönderim idempotent. |
+| `POST /api/vault-files/uploads/{upload_id}/complete` | Sahip JWT’si. Tüm chunk’lar doğrulanınca item ve blob’ları tek transaction’da etkinleştirir. Eksik upload görünür emanet oluşturmaz. |
+| `DELETE /api/vault-files/uploads/{upload_id}` | Sahip JWT’si. Yarım yüklemeyi iptal eder. |
+| `PUT /api/vault-files/{item_id}/uploads` | Sahip JWT’si ve `If-Match`. Atama veya hazırlanmış alıcı zarfı varsa reddedilir. Tamamlanana kadar önceki sürüm kullanılabilir. |
+| `GET /api/vault-files/items/{item_id}/chunks/{index}` | Sahip JWT’si. Yalnızca aynı hesabın etkin dosya emanetindeki ciphertext chunk’ı. |
+| `GET /api/vault-release/items/{item_id}/chunks/{index}` | Alıcı token’ı. Her chunk isteğinde açık olay, iki güncel onay, doğrulanmış davet, atama ve revision tekrar denetlenir. |
+
+Android her chunk’ı cihazda AES-256-GCM ile şifreler. Son 256 KiB chunk sıfırlarla doldurulduğu için sunucu yalnızca 256 KiB yuvarlanmış boyutu görür; gerçek boyut ve metadata şifreli manifestte kalır. GCM AAD owner, item, revision, gerçek boyut, chunk sayısı ve index’i bağlar. Alıcı data key’i FAZ 5 RSA zarfı ile kendi cihazında açar ve chunk’ları tek tek çözer. Açılan geçici dosya yalnızca özel uygulama cache’inde oluşturulur, `FileProvider` üzerinden salt-okunur paylaşılır ve 10 dakika içinde veya ekran kapanınca silinir.
+
+PDF ve fotoğraflar için dosya başına 10 MiB, MP4 için 50 MiB; parça başına 256 KiB; hesap başına 3 bekleyen upload/100 MiB staging ve 512 MiB kalıcı şifreli chunk kotası vardır. 24 saatten eski staging kayıtları yeni upload başlarken temizlenir. Canlıya geçmeden önce ayrıca periyodik staging temizliği, PostgreSQL kapasite/backup/restore provası ve kota izleme kurulmalıdır. Migration `0008_encrypted_vault_files.sql` geriye uyumludur; yalnızca test şemasında uygulanıp rollback/repeat ve backup testlerine eklenmiştir.

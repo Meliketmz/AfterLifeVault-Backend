@@ -65,12 +65,128 @@ def vault_item(client):
     from recipient_release import encode_part
 
     part = lambda size: encode_part(token_bytes(size))
-    recovery = ".".join(("alr1", str(uuid4()), part(32), part(12), part(48)))
-    assert client.put("/api/vault-recovery", json={"envelope": recovery}).status_code == 200
+    if client.get("/api/vault-recovery").json()["envelope"] is None:
+        recovery = ".".join(("alr1", str(uuid4()), part(32), part(12), part(48)))
+        assert client.put("/api/vault-recovery", json={"envelope": recovery}).status_code == 200
     item = str(uuid4())
     content = ".".join(("alv1", item, part(12), part(40), part(40)))
     assert client.post(VAULT, json={"content": content}).status_code == 201
     return item, content
+
+
+def file_manifest(item_id):
+    from recipient_release import encode_part
+
+    return ".".join(("alv1", str(item_id), encode_part(token_bytes(12)),
+                     encode_part(token_bytes(80)), encode_part(token_bytes(40))))
+
+
+def upload_file(client, item_id, size_bytes, ciphertext):
+    manifest = file_manifest(item_id)
+    response = client.post("/api/vault-files/uploads", json={
+        "item_id": str(item_id), "content": manifest,
+        "transfer_size_bytes": ((size_bytes + 262143) // 262144) * 262144,
+    })
+    assert response.status_code == 201, response.text
+    upload_id = response.json()["upload_id"]
+    assert response.json()["chunk_count"] == 1
+    chunk = client.put(f"/api/vault-files/uploads/{upload_id}/chunks/0", content=ciphertext)
+    assert chunk.status_code == 204, chunk.text
+    complete = client.post(f"/api/vault-files/uploads/{upload_id}/complete")
+    assert complete.status_code == 200, complete.text
+    return manifest, complete.json()["revision"]
+
+
+def test_vault_file_upload_is_bounded_private_versioned_and_owner_scoped(release_test, invitation_mail):
+    (client, db, current, owner, other), _ = release_test
+    from security import create_access_token
+
+    owner_headers = {"Authorization": f"Bearer {create_access_token(owner)}"}
+    seed_item, seed_content = vault_item(client)
+    item = uuid4()
+    content = file_manifest(item)
+    size = 17
+    upload = client.post("/api/vault-files/uploads", json={
+        "item_id": str(item), "content": content, "transfer_size_bytes": 262144,
+    })
+    assert upload.status_code == 201
+    upload_id = upload.json()["upload_id"]
+    chunks = "/api/vault-files/uploads/" + upload_id + "/chunks/0"
+    assert client.put(chunks, content=b"truncated").status_code == 422
+    assert client.post(f"/api/vault-files/uploads/{upload_id}/complete").status_code == 409
+    assert all(row["id"] != str(item) for row in client.get(VAULT).json())
+    assert client.delete(f"/api/vault-files/uploads/{upload_id}").status_code == 204
+
+    too_large_id = uuid4()
+    assert client.post("/api/vault-files/uploads", json={
+        "item_id": str(too_large_id), "content": file_manifest(too_large_id),
+        "transfer_size_bytes": 52_690_944,
+    }).status_code == 422
+    large_uploads = []
+    for _ in range(2):
+        large_id = uuid4()
+        response = client.post("/api/vault-files/uploads", json={
+            "item_id": str(large_id), "content": file_manifest(large_id),
+            "transfer_size_bytes": 52_428_800,
+        })
+        assert response.status_code == 201
+        large_uploads.append(response.json()["upload_id"])
+    rejected_id = uuid4()
+    assert client.post("/api/vault-files/uploads", json={
+        "item_id": str(rejected_id), "content": file_manifest(rejected_id),
+        "transfer_size_bytes": 262_144,
+    }).status_code == 429
+    for pending_id in large_uploads:
+        assert client.delete(f"/api/vault-files/uploads/{pending_id}").status_code == 204
+
+    first_ciphertext = token_bytes(262144 + 28)
+    manifest, first_revision = upload_file(client, item, size, first_ciphertext)
+    stored = next(row for row in client.get(VAULT).json() if row["id"] == str(item))
+    assert stored["type"] == "encrypted_file" and stored["title"] == "Encrypted text"
+    assert stored["content"] == manifest and "private-document.pdf" not in stored["content"]
+    assert client.get(f"/api/vault-files/items/{item}/chunks/0").content == first_ciphertext
+    assert client.put(f"{VAULT}/{item}", json={"content": manifest}, headers={
+        **owner_headers, "If-Match": f'"{first_revision}"',
+    }).status_code == 409
+
+    person, _ = new_invitee(client, "recipients")
+    assert client.put(f"/api/recipient-assignments/{person}/{item}").status_code == 204
+    catalog = client.get("/api/recipient-assignments/catalog").json()
+    assert next(row for row in catalog if row["id"] == str(item))["category"] == "files"
+
+    second_ciphertext = token_bytes(262144 + 28)
+    second_manifest = file_manifest(item)
+    updated = client.put(f"/api/vault-files/{item}/uploads", json={
+        "item_id": str(item), "content": second_manifest, "transfer_size_bytes": 262144,
+    }, headers={**owner_headers, "If-Match": f'"{first_revision}"'})
+    assert updated.status_code == 200
+    upload_id = updated.json()["upload_id"]
+    assert client.put(f"/api/vault-files/uploads/{upload_id}/chunks/0", content=second_ciphertext).status_code == 204
+    completed = client.post(f"/api/vault-files/uploads/{upload_id}/complete")
+    assert completed.status_code == 200
+    assert client.get(f"/api/vault-files/items/{item}/chunks/0").content == second_ciphertext
+    assert client.put(f"/api/vault-files/{item}/uploads", json={
+        "item_id": str(item), "content": file_manifest(item), "transfer_size_bytes": 262144,
+    }, headers={**owner_headers, "If-Match": f'"{first_revision}"'}).status_code == 412
+
+    current["id"] = other
+    try:
+        part = lambda length: __import__("recipient_release").encode_part(token_bytes(length))
+        recovery = ".".join(("alr1", str(uuid4()), part(32), part(12), part(48)))
+        assert client.put("/api/vault-recovery", json={"envelope": recovery}).status_code == 200
+        assert client.get(VAULT).json() == []
+        assert client.get(f"/api/vault-files/items/{item}/chunks/0").status_code == 404
+        assert client.get("/api/recipient-assignments/catalog").json() == []
+    finally:
+        current["id"] = owner
+
+    revision = completed.json()["revision"]
+    assert client.delete(f"{VAULT}/{item}", headers={**owner_headers, "If-Match": f'"{revision}"'}).status_code == 204
+    assert client.get(f"/api/vault-files/items/{item}/chunks/0").status_code == 404
+    seed_revision = hashlib.sha256(seed_content.encode()).hexdigest()
+    assert client.delete(f"{VAULT}/{seed_item}",
+                         headers={**owner_headers, "If-Match": f'"{seed_revision}"'}).status_code == 204
+    assert client.delete(f"/api/recipients/{person}").status_code == 204
 
 
 def test_release_requires_prior_envelope_live_approval_and_bound_account(
@@ -183,6 +299,82 @@ def test_expiry_attempt_cap_and_runtime_gate(release_test, clock, invitation_mai
         assert client.get(BASE + "/items", headers={}).status_code == 403
 
 
+def test_recipient_release_streams_only_assigned_file_chunks_after_live_approvals(
+    release_test, clock, mail, invitation_mail,
+):
+    from recipient_release import encode_part
+
+    (client, _, _, owner, _), sender = release_test
+    vault_item(client)
+    recipient_id, invitation = verified_recipient(client, invitation_mail)
+    other_id, other_invitation = verified_recipient(client, invitation_mail)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    assert authorize(client, credentials(challenge(client, sender, invitation, key), sender, key)).status_code == 200
+    assert authorize(client, credentials(challenge(client, sender, other_invitation, other_key), sender, other_key)).status_code == 200
+
+    item = uuid4()
+    size = 23
+    content = file_manifest(item)
+    ciphertext = token_bytes(262144 + 28)
+    manifest, _ = upload_file(client, item, size, ciphertext)
+    assert manifest == content or manifest.startswith("alv1.")
+    assert client.put(f"/api/recipient-assignments/{recipient_id}/{item}").status_code == 204
+    assert client.put(f"/api/recipient-assignments/{other_id}/{item}").status_code == 204
+    for existing in client.get("/api/trusted-contacts").json():
+        assert client.delete(f"/api/trusted-contacts/{existing['id']}").status_code == 204
+    first_contact, _ = verified_contact(client, invitation_mail)
+    second_contact, _ = verified_contact(client, invitation_mail)
+    reset_activity = client.post("/api/activity-control/active")
+    assert reset_activity.status_code in (200, 409)
+    assert client.put("/api/activity-control", json=SETTINGS).status_code == 200
+    row = next(entry for entry in client.get(f"{BASE}/owner/{item}").json()
+               if entry["recipient_id"] == recipient_id)
+    revision = hashlib.sha256(manifest.encode()).hexdigest()
+    owner_data_key = token_bytes(32)
+    envelope = {
+        "revision": revision,
+        "fingerprint": row["fingerprint"],
+        "wrapped_key": encode_part(key.public_key().encrypt(owner_data_key, OAEP)),
+    }
+    assert client.put(f"{BASE}/owner/{item}/{recipient_id}", json=envelope).status_code == 204
+
+    advance(clock, days=7)
+    advance(clock, days=1)
+    offers = list(approvals(mail).values())
+    assert len(offers) == 2
+    assert approve(client, offers[0]).status_code == 204
+    advance(clock, minutes=1)
+    before_second = authorize(client, credentials(challenge(client, sender, invitation, key), sender, key))
+    assert before_second.json()["token"] is None
+    assert approve(client, offers[1]).status_code == 204
+    advance(clock, minutes=1)
+
+    allowed = authorize(client, credentials(challenge(client, sender, invitation, key), sender, key))
+    other = authorize(client, credentials(challenge(client, sender, other_invitation, other_key), sender, other_key))
+    owner_grant = {"Authorization": "Recipient " + allowed.json()["token"]}
+    other_grant = {"Authorization": "Recipient " + other.json()["token"]}
+    assert client.get(BASE + "/items", headers=owner_grant).json() == [{"item_id": str(item)}]
+    assert client.get(f"{BASE}/items/{item}/chunks/0", headers=owner_grant).content == ciphertext
+    assert client.get(BASE + "/items", headers=other_grant).json() == []
+    assert client.get(f"{BASE}/items/{item}/chunks/0", headers=other_grant).status_code == 404
+
+    assert client.delete(f"/api/recipient-assignments/{recipient_id}/{item}").status_code == 204
+    assert client.get(f"{BASE}/items/{item}/chunks/0", headers=owner_grant).status_code == 404
+    assert client.post("/api/activity-control/active").status_code == 200
+    assert client.get(BASE + "/items", headers=owner_grant).status_code == 403
+
+    assert client.delete(f"/api/trusted-contacts/{first_contact}").status_code == 204
+    assert client.delete(f"/api/trusted-contacts/{second_contact}").status_code == 204
+    assert client.delete(f"/api/recipients/{recipient_id}").status_code == 204
+    assert client.delete(f"/api/recipients/{other_id}").status_code == 204
+    revision_header = '"' + revision + '"'
+    assert client.delete(f"{VAULT}/{item}", headers={
+        "Authorization": f"Bearer {__import__('security').create_access_token(owner)}",
+        "If-Match": revision_header,
+    }).status_code == 204
+
+
 def test_release_migration_repeat_and_rollback(environment):
     _, db, _, _, _ = environment
     schema = sql.Identifier("release_rollback_" + uuid4().hex)
@@ -204,5 +396,32 @@ def test_release_migration_repeat_and_rollback(environment):
                 assert cursor.fetchone()["table_name"] is not None
             cursor.execute("SELECT to_regclass('recipient_release_envelope') AS table_name")
             assert cursor.fetchone()["table_name"] is None
+            cursor.execute('SELECT count(*) AS n FROM "USER"')
+            assert cursor.fetchone()["n"] == 1
+
+
+def test_vault_file_migration_repeat_and_rollback(environment):
+    _, db, _, _, _ = environment
+    migration = Path(__file__).resolve().parents[1] / "migrations" / "0008_encrypted_vault_files.sql"
+    schema = sql.Identifier("file_rollback_" + uuid4().hex)
+    from schema import SCHEMA_SQL
+
+    with db.connection() as conn, conn.cursor() as cursor:
+        with conn.transaction(force_rollback=True):
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+            cursor.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
+            cursor.execute(SCHEMA_SQL)
+            for path in sorted(migration.parent.glob("000[1-7]_*.sql")):
+                cursor.execute(path.read_text(encoding="utf-8"))
+            cursor.execute("INSERT INTO \"USER\" (\"Name\", \"Email\") VALUES ('Synthetic', 'file@example.test')")
+            with conn.transaction(force_rollback=True):
+                for _ in range(2):
+                    cursor.execute(migration.read_text(encoding="utf-8"))
+                for table in ("vault_file_upload", "vault_file_upload_chunk", "vault_file_chunk"):
+                    cursor.execute("SELECT to_regclass(%s) AS table_name", (table,))
+                    assert cursor.fetchone()["table_name"] is not None
+            for table in ("vault_file_upload", "vault_file_upload_chunk", "vault_file_chunk"):
+                cursor.execute("SELECT to_regclass(%s) AS table_name", (table,))
+                assert cursor.fetchone()["table_name"] is None
             cursor.execute('SELECT count(*) AS n FROM "USER"')
             assert cursor.fetchone()["n"] == 1

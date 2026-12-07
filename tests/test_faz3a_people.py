@@ -48,6 +48,7 @@ def environment():
                 import trusted_contact
                 import vault
                 import vault_recovery
+                import vault_files
                 import recipient_assignment
                 import access_code
                 import person_invitation
@@ -71,7 +72,7 @@ def environment():
                             kwargs["headers"] = {"Authorization": f"Bearer {tokens[current['id']]}"}
                         return super().request(*args, **kwargs)
 
-                modules = (recipient, trusted_contact, recipient_assignment, access_code, person_invitation, activity_control, recipient_release, vault, vault_recovery, security)
+                modules = (recipient, trusted_contact, recipient_assignment, access_code, person_invitation, activity_control, recipient_release, vault, vault_recovery, vault_files, security)
                 with ExitStack() as stack:
                     for module in modules:
                         stack.enter_context(patch.object(module, "database", db))

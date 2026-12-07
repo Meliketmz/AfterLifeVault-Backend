@@ -17,6 +17,7 @@ from recipient_assignment import router as recipient_assignment_router
 from trusted_contact import router as trusted_contact_router
 from vault import create_vault_item, update_vault_item
 from vault import router as vault_router
+from vault_files import router as vault_files_router
 from vault_recovery import create_recovery
 from vault_recovery import router as vault_recovery_router
 
@@ -31,6 +32,7 @@ app.include_router(person_invitation_router)
 app.include_router(recipient_assignment_router)
 app.include_router(trusted_contact_router)
 app.include_router(vault_router)
+app.include_router(vault_files_router)
 app.include_router(vault_recovery_router)
 
 

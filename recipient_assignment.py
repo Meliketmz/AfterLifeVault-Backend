@@ -12,12 +12,12 @@ from security import get_current_user_id
 router = APIRouter(prefix="/api/recipient-assignments", tags=["recipient-assignments"])
 database = Database()
 ASSIGNABLE = '''v."OwnerUserId" = %s AND v."AccountKeyId" IS NOT NULL AND v."EncryptionVersion" = 1
-    AND v."Type" = 'encrypted_text' AND v."Status" = 'active' '''
+    AND v."Type" IN ('encrypted_text', 'encrypted_file') AND v."Status" = 'active' '''
 
 
 class AssignableItem(BaseModel):
     id: UUID
-    category: Literal["messages"] = "messages"
+    category: Literal["messages", "files"]
 
 
 def require_recipient(cursor, owner_id: UUID, recipient_id: UUID) -> None:
@@ -32,7 +32,9 @@ def require_recipient(cursor, owner_id: UUID, recipient_id: UUID) -> None:
 @router.get("/catalog", response_model=list[AssignableItem])
 def list_assignable_items(owner_id: UUID = Depends(get_current_user_id)) -> list[dict]:
     return database.fetch_all(
-        f'SELECT v."Id" AS id FROM "VAULT_ITEM" v WHERE {ASSIGNABLE} ORDER BY v."Id"', (owner_id,),
+        f'''SELECT v."Id" AS id,
+                   CASE WHEN v."Type"='encrypted_file' THEN 'files' ELSE 'messages' END AS category
+            FROM "VAULT_ITEM" v WHERE {ASSIGNABLE} ORDER BY v."Id"''', (owner_id,),
     )
 
 
@@ -46,7 +48,8 @@ def list_assignments(recipient_id: UUID, owner_id: UUID = Depends(get_current_us
         if cursor.fetchone() is None:
             raise HTTPException(status_code=404, detail="Alıcı bulunamadı.")
         cursor.execute(
-            f'''SELECT v."Id" AS id
+            f'''SELECT v."Id" AS id,
+                       CASE WHEN v."Type"='encrypted_file' THEN 'files' ELSE 'messages' END AS category
                 FROM "VAULT_RECIPIENT_ASSIGNMENT" a JOIN "VAULT_ITEM" v
                 ON (v."OwnerUserId", v."Id") = (a."OwnerUserId", a."VaultItemId")
                 WHERE {ASSIGNABLE} AND a."RecipientId" = %s ORDER BY v."Id"''',

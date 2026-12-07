@@ -165,15 +165,20 @@ def update_vault_item(
     revision = expected_revision(if_match)
     with database.connection() as connection, connection.cursor() as cursor:
         lock_owner(cursor, access.owner_id)
+        cursor.execute(f'SELECT "Type" AS item_type FROM "VAULT_ITEM" WHERE {OWNER_SCOPE_SQL}',
+                       (item_id, access.owner_id, access.key_id))
+        current = cursor.fetchone()
+        if current is not None and current["item_type"] != ENCRYPTED_TYPE:
+            raise HTTPException(409, "Dosya emanetleri dosya güncelleme uç noktasını kullanmalıdır.")
         cursor.execute("SELECT 1 FROM recipient_release_envelope WHERE owner_id=%s AND item_id=%s LIMIT 1",
                        (access.owner_id, item_id))
         if cursor.fetchone():
             raise HTTPException(409, "Düzenlemeden önce alıcı atamalarını kaldırın. Sonra yeni zarflar hazırlayın.")
         cursor.execute(f"""
             UPDATE "VAULT_ITEM" SET "Content" = %s
-            WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s
+            WHERE {OWNER_SCOPE_SQL} AND "Type" = %s AND {REVISION_SQL} = %s
             RETURNING {VAULT_ITEM_COLUMNS}
-        """, (payload.content, item_id, access.owner_id, access.key_id, revision))
+        """, (payload.content, item_id, access.owner_id, access.key_id, ENCRYPTED_TYPE, revision))
         item = cursor.fetchone()
     if item is None:
         reject_stale_mutation(item_id, access)

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Path as ApiPath, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from activity_control import REQUIRED_APPROVALS, approved_count, current_event
@@ -34,12 +34,13 @@ VERIFIED = '''
     WHERE i."VerifiedAt" IS NOT NULL AND i."Email" = lower(btrim(r."Email"))
 '''
 ELIGIBLE = f'''
-    SELECT v."Content" AS content, e.item_id, e.revision, e.wrapped_key
+    SELECT v."Content" AS content, v."Type" AS item_type, e.item_id, e.revision, e.wrapped_key
     FROM recipient_release_envelope e
     JOIN "VAULT_ITEM" v ON (v."OwnerUserId", v."Id") = (e.owner_id, e.item_id)
     WHERE e.owner_id = %s AND e.recipient_id = %s AND e.invitation_id = %s AND e.prepared_at < %s
       AND v."AccountKeyId" IS NOT NULL AND v."EncryptionVersion" = 1
-      AND v."Type" = 'encrypted_text' AND v."Status" = 'active' AND e.revision = {REVISION_SQL}
+    AND v."Type" IN ('encrypted_text', 'encrypted_file') AND v."Status" = 'active'
+    AND e.revision = {REVISION_SQL}
 '''
 
 
@@ -256,7 +257,7 @@ def prepare_envelope(item_id: UUID, recipient_id: UUID, payload: EnvelopeWrite,
             JOIN recipient_release_key k USING (invitation_id)
             WHERE a."OwnerUserId"=%s AND a."VaultItemId"=%s AND a."RecipientId"=%s
               AND v."AccountKeyId" IS NOT NULL AND v."EncryptionVersion"=1
-              AND v."Type"='encrypted_text' AND v."Status"='active'
+              AND v."Type" IN ('encrypted_text', 'encrypted_file') AND v."Status"='active'
         """, (owner, item_id, recipient_id))
         row = cursor.fetchone()
         if row is None:
@@ -271,7 +272,7 @@ def prepare_envelope(item_id: UUID, recipient_id: UUID, payload: EnvelopeWrite,
               activity_control.now_utc()))
 
 
-def read_released(authorization: str | None, item_id: UUID | None):
+def read_released(authorization: str | None, item_id: UUID | None, chunk_index: int | None = None):
     if not authorization or not authorization.startswith("Recipient "):
         raise HTTPException(401, "Geçerli alıcı oturumu gerekli.")
     token = authorization.removeprefix("Recipient ")
@@ -305,6 +306,17 @@ def read_released(authorization: str | None, item_id: UUID | None):
         item = cursor.fetchone()
         if item is None:
             raise HTTPException(404, "Emanet bulunamadı.")
+        if chunk_index is not None:
+            if item["item_type"] != "encrypted_file":
+                raise HTTPException(404, "Emanet bulunamadı.")
+            cursor.execute("""
+                SELECT ciphertext FROM vault_file_chunk
+                WHERE owner_id=%s AND item_id=%s AND chunk_index=%s
+            """, (owner, item_id, chunk_index))
+            chunk = cursor.fetchone()
+            if chunk is None:
+                raise HTTPException(404, "Emanet bulunamadı.")
+            return bytes(chunk["ciphertext"])
         version, _, nonce, ciphertext, _ = item["content"].split(".")
         return {"owner_id": owner, "recipient_id": recipient["recipient_id"], "item_id": item_id,
                 "version": version, "nonce": nonce, "ciphertext": ciphertext,
@@ -321,3 +333,13 @@ def items(response: Response, authorization: Annotated[str | None, Header()] = N
 def detail(item_id: UUID, response: Response, authorization: Annotated[str | None, Header()] = None):
     response.headers["Cache-Control"] = "no-store"
     return read_released(authorization, item_id)
+
+
+@router.get("/items/{item_id}/chunks/{chunk_index}", dependencies=[Depends(enabled)])
+def released_chunk(
+    item_id: UUID,
+    chunk_index: int = ApiPath(ge=0, lt=200),
+    authorization: Annotated[str | None, Header()] = None,
+) -> Response:
+    return Response(content=read_released(authorization, item_id, chunk_index),
+                    media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
