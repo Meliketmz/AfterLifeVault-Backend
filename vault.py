@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database import Database
+from people import lock_owner
 from vault_recovery import decode_segment, find_recovery, get_vault_owner
 
 
@@ -161,14 +162,19 @@ def update_vault_item(
 ) -> dict:
     if payload.record_id != item_id:
         raise HTTPException(status_code=422, detail="Şifreli zarf ve URL kimliği eşleşmiyor.")
-    item = database.execute_returning(
-        f"""
-        UPDATE "VAULT_ITEM" SET "Content" = %s
-        WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s
-        RETURNING {VAULT_ITEM_COLUMNS}
-        """,
-        (payload.content, item_id, access.owner_id, access.key_id, expected_revision(if_match)),
-    )
+    revision = expected_revision(if_match)
+    with database.connection() as connection, connection.cursor() as cursor:
+        lock_owner(cursor, access.owner_id)
+        cursor.execute("SELECT 1 FROM recipient_release_envelope WHERE owner_id=%s AND item_id=%s LIMIT 1",
+                       (access.owner_id, item_id))
+        if cursor.fetchone():
+            raise HTTPException(409, "Düzenlemeden önce alıcı atamalarını kaldırın. Sonra yeni zarflar hazırlayın.")
+        cursor.execute(f"""
+            UPDATE "VAULT_ITEM" SET "Content" = %s
+            WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s
+            RETURNING {VAULT_ITEM_COLUMNS}
+        """, (payload.content, item_id, access.owner_id, access.key_id, revision))
+        item = cursor.fetchone()
     if item is None:
         reject_stale_mutation(item_id, access)
     return item_headers(response, item)
@@ -178,9 +184,13 @@ def update_vault_item(
 def delete_vault_item(
     item_id: UUID, access: VaultAccess = Depends(get_vault_access), if_match: str | None = Header(default=None),
 ) -> None:
-    item = database.execute_returning(
-        f'DELETE FROM "VAULT_ITEM" WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s RETURNING "Id"',
-        (item_id, access.owner_id, access.key_id, expected_revision(if_match)),
-    )
+    revision = expected_revision(if_match)
+    with database.connection() as connection, connection.cursor() as cursor:
+        lock_owner(cursor, access.owner_id)
+        cursor.execute(
+            f'DELETE FROM "VAULT_ITEM" WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s RETURNING "Id"',
+            (item_id, access.owner_id, access.key_id, revision),
+        )
+        item = cursor.fetchone()
     if item is None:
         reject_stale_mutation(item_id, access)

@@ -31,6 +31,15 @@
    `recoversAfterAppDataResetAndIsolatesSecondAccount` metoduna aynı
    hesabı, `vaultCode` değerini ve dördüncü hesabı `otherVaultEmail` ile
    `otherVaultPassword` olarak verin.
+   FAZ 5 alıcı açılımı provasında harness'i `AFTERLIFE_RELEASE_FIXTURE=1`
+   ile başlatın. `releasesOnlyPreparedTextToBoundRecipientAfterBothApprovals`
+   testi için `-PafterlifePeopleAuditTestEnabled=true`,
+   `-PafterlifeVaultRecoveryTestEnabled=true` ve yerel HTTPS adresini kullanın.
+   `releaseGuard`, `releaseInvite`, `releaseOtherInvite`, `releaseRecipient`,
+   `releaseCertificate` (Base64 sertifika), `peopleEmail` ve `peoplePassword`
+   runner argümanlarını yalnızca `fixture-ready.json` içindeki sentetik
+   fixture'dan sağlayın. Harness portunu ADB reverse ile eşleyin. Test sertifikası
+   yalnızca instrumentation süresince güvenilir olur ve test sonunda sıfırlanır.
 6. Provadan sonra test sunucusunu ve geçici veritabanını durdurun.
    Sadece provaya ait uygulamayı, ADB eşlemesini ve geçici klasörü silin.
    Sertifika özel anahtarını ve sentetik hesap dosyasını çıktı veya

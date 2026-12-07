@@ -189,9 +189,9 @@ def advance_owner(owner_id: UUID) -> None:
             if now < settings["last_active_at"] + timedelta(days=settings["interval_days"]):
                 return
             cursor.execute("""
-                INSERT INTO activity_event (id, owner_id, waiting_days, phase)
-                VALUES (%s, %s, %s, 'waiting') RETURNING *
-            """, (uuid4(), owner_id, settings["waiting_days"]))
+                INSERT INTO activity_event (id, owner_id, waiting_days, phase, opened_at)
+                VALUES (%s, %s, %s, 'waiting', %s) RETURNING *
+            """, (uuid4(), owner_id, settings["waiting_days"], now))
             event = cursor.fetchone()
         event_id = event["id"]
         if event["phase"] == "waiting":

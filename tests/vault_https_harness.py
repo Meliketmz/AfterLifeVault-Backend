@@ -144,6 +144,66 @@ def prepare_activity_test(account: dict) -> list[dict]:
     ]
 
 
+def prepare_release_test(account: dict) -> dict:
+    from fastapi import Header, HTTPException
+    from fastapi.testclient import TestClient
+    import activity_control
+    import person_invitation
+    import recipient_release
+    from main import app
+
+    guard = secrets.token_urlsafe(32)
+    sender = SyntheticSender()
+    person_invitation.get_email_sender = lambda: sender
+    activity_control.get_email_sender = lambda: sender
+    recipient_release.get_email_sender = lambda: sender
+    clock = [datetime.now(timezone.utc)]
+    activity_control.now_utc = lambda: clock[0]
+
+    @app.post("/__release_test/tick", include_in_schema=False)
+    def tick(step: str, x_test_guard: str = Header()):
+        if not secrets.compare_digest(guard, x_test_guard):
+            raise HTTPException(404)
+        clock[0] += {"interval": timedelta(days=7), "waiting": timedelta(days=1),
+                     "resend": timedelta(minutes=1)}[step]
+        activity_control.run_due_checks()
+        return {}
+
+    @app.get("/__release_test/codes", include_in_schema=False)
+    def fixture_codes(x_test_guard: str = Header()):
+        if not secrets.compare_digest(guard, x_test_guard):
+            raise HTTPException(404)
+        return {
+            "codes": [re.search(r"Alıcı kodu: (\d{12})", body)[1]
+                      for body in sender.outbox if "Alıcı kodu:" in body],
+            "offers": [{"event_id": re.search(r"Olay kimliği: ([0-9a-f-]{36})", body)[1],
+                        "approval_id": re.search(r"Onay kimliği: ([0-9a-f-]{36})", body)[1],
+                        "code": re.search(r"Onay kodu: ([0-9]{12})", body)[1]}
+                       for body in sender.outbox if "Onay kodu:" in body],
+        }
+
+    contact_invites = []
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json=account)
+        login.raise_for_status()
+        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+        for role in ("trusted-contacts", "trusted-contacts", "recipients", "recipients"):
+            person = client.post(f"/api/{role}", headers=headers,
+                                 json={"name": "Sentetik " + ("alıcı" if role == "recipients" else "vekil"),
+                                       "email": f"{uuid4()}@example.test"})
+            person.raise_for_status()
+            person_id = person.json()["id"]
+            client.post(f"/api/person-invitations/{role}/{person_id}", headers=headers).raise_for_status()
+            body = sender.outbox[-1]
+            proof = {"invitation_id": re.search(r"Davet kimliği: ([0-9a-f-]{36})", body)[1],
+                     "code": re.search(r"Doğrulama kodu: ([0-9]{6})", body)[1]}
+            client.post("/api/person-invitations/verify", json=proof).raise_for_status()
+            if role == "recipients":
+                contact_invites.append({"recipient_id": person_id, "invitation_id": proof["invitation_id"]})
+        client.put("/api/activity-control", headers=headers, json={"interval_days": 7, "waiting_days": 1}).raise_for_status()
+    return {"guard": guard, "recipients": contact_invites}
+
+
 def make_certificate(directory: Path) -> tuple[Path, Path]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     address = ip_address("127.0.0.1")
@@ -175,6 +235,7 @@ def main() -> None:
     accounts = json.loads(fixture.read_text(encoding="utf-8"))
     invitation = prepare_invitation_test(accounts[1]) if os.getenv("AFTERLIFE_PERSON_INVITATION_FIXTURE") == "1" else None
     activity = prepare_activity_test(accounts[0]) if os.getenv("AFTERLIFE_ACTIVITY_FIXTURE") == "1" else None
+    release = prepare_release_test(accounts[2]) if os.getenv("AFTERLIFE_RELEASE_FIXTURE") == "1" else None
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -186,6 +247,7 @@ def main() -> None:
             "accounts": accounts,
             "invitation": invitation,
             "activity": activity,
+            "release": release,
         }), encoding="utf-8")
         fixture.unlink()
         config = uvicorn.Config(app, ssl_certfile=str(cert), ssl_keyfile=str(private_key), access_log=False)

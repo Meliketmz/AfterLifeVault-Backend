@@ -11,6 +11,7 @@ from auth import register
 from auth import router as auth_router
 from email_verification import router as email_verification_router
 from recipient import router as recipient_router
+from recipient_release import router as recipient_release_router
 from person_invitation import router as person_invitation_router
 from recipient_assignment import router as recipient_assignment_router
 from trusted_contact import router as trusted_contact_router
@@ -25,6 +26,7 @@ app.include_router(access_code_router)
 app.include_router(activity_control_router)
 app.include_router(email_verification_router)
 app.include_router(recipient_router)
+app.include_router(recipient_release_router)
 app.include_router(person_invitation_router)
 app.include_router(recipient_assignment_router)
 app.include_router(trusted_contact_router)
@@ -39,6 +41,8 @@ async def validation_error_handler(
     endpoint = request.scope.get("endpoint")
     if endpoint in (create_vault_item, update_vault_item, create_recovery):
         return JSONResponse(status_code=422, content={"detail": "Geçersiz şifreli emanet isteği."})
+    if request.url.path.startswith("/api/vault-release"):
+        return JSONResponse(status_code=422, content={"detail": "Geçersiz alıcı açılım isteği."})
     if request.url.path.startswith("/api/activity-control"):
         return JSONResponse(status_code=422, content={"detail": "Geçersiz aktiflik veya onay isteği."})
     if any(

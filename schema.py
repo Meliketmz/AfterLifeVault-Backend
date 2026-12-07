@@ -110,5 +110,6 @@ def create_schema(database: Database) -> None:
             for filename in (
                 "0001_registration_proof.sql", "0002_encrypted_vault.sql",
                 "0003_vault_recovery.sql", "0004_recipient_assignments.sql", "0005_person_invitations.sql", "0006_activity_control.sql",
+                "0007_recipient_release.sql",
             ):
                 cursor.execute((migrations / filename).read_text(encoding="utf-8"))

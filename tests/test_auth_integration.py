@@ -88,7 +88,7 @@ class AuthIntegrationTests(unittest.TestCase):
         create_schema(test_database)
         for name in (
             "auth", "email_verification", "security", "vault", "vault_recovery", "recipient",
-            "access_code", "trusted_contact", "recipient_assignment", "person_invitation", "activity_control",
+            "access_code", "trusted_contact", "recipient_assignment", "person_invitation", "activity_control", "recipient_release",
         ):
             router_database = Database()
             cls.addClassCleanup(router_database.close)

@@ -601,3 +601,35 @@ Adres değişikliği veya davet doğrulamasının kaldırılması ilgili vekilin
 Sağlayıcı hatası sonraki çalıştırmada yeniden denenir. Hatırlatma gönderilemezse bekleme süresi başlamaz.
 Bildirim sağlayıcısının isteği kabul edip yanıtı kaybettiği durumda yeniden deneme aynı kodu içeren ikinci bir e-posta üretebilir.
 Canlı zamanlayıcı kurulumundan önce test ortamında Brevo teslimatı ve çalışma aralığı ayrıca doğrulanmalıdır.
+
+## Yetkili alıcıya şifreli metin açılımı
+
+Bu uçlar, şifreli kasa kapısıyla birlikte yalnızca izole test uygulamasında etkinleştirilir. Üretim varsayılanı kapalıdır.
+
+| Uç | Yetki ve veri |
+| --- | --- |
+| `POST /api/vault-release/challenge` | Doğrulanmış alıcı `invitation_id` değeri ve kanonik Base64URL RSA SPKI `public_key`. `challenge_id` ile cihaz anahtarı için `encrypted_proof` döner. 12 haneli kod yalnızca e-posta ile iletilir. |
+| `POST /api/vault-release/authorize` | `challenge_id`, e-posta `code` değeri ve cihazda açılmış Base64URL `proof`. İlk doğrulamadan sonra açık anahtar bu davete sabitlenir. Aktif ve onaylı olay yoksa `token` boştur. |
+| `GET /api/vault-release/owner/{item_id}` | Sahip JWT’si. Emanete atanmış alıcıların açık anahtarları, parmak izleri ve hazırlık durumu. |
+| `PUT /api/vault-release/owner/{item_id}/{recipient_id}` | Sahip JWT’si. Güncel emanet `revision`, karşılaştırılmış `fingerprint` ve `wrapped_key`. Açık olay varken kabul edilmez. |
+| `GET /api/vault-release/items` | `Authorization: Recipient <token>`. Yalnızca açılabilir emanet kimlikleri. |
+| `GET /api/vault-release/items/{item_id}` | Aynı alıcı yetkisi. Başlık ve metin dahil yalnızca alv1 ciphertext, nonce, bağlama metadatası ve alıcının sarılı emanet anahtarı. |
+
+Doğrulama isteği 1 dakika beklemeli, 5 dakika geçerli ve tek kullanımlıktır. Beş hatalı denemede kilitlenir.
+Cihaz, e-posta koduna ek olarak açık anahtarına gönderilen rastgele şifreli kanıtı çözmelidir.
+Alıcı oturumu 5 dakika sürer. Her okumada açık olay, iki güncel doğrulanmış vekil onayı, alıcı daveti,
+atama ve güncel emanet sürümü denetlenir. Olay öncesinde hazırlanmamış zarflar teslim edilmez.
+`0007_recipient_release.sql` öncesinde açılan olaylarda başlangıç zamanı bulunmadığı için erişim kapalı kalır.
+
+Android Keystore, davet ve HTTPS origin başına dışarı çıkarılamayan bir RSA-2048 özel anahtar üretir.
+RSAES-OAEP SHA-256 ve MGF1-SHA-1, Android Keystore uyumluluğu için kullanılır.
+Sahip, ayrı bir güvenilir kanaldan doğruladığı SHA-256 açık anahtar parmak izini girer.
+OAEP çıktısı yalnızca 32 baytlık emanet anahtarını ve sahip, alıcı, emanet, sürüm, parmak izi bağlamının
+SHA-256 özetini sarar. Alv1 AES-GCM ciphertext ve AAD biçimi korunur. Sahip anahtarı ve plaintext gönderilmez.
+Sunucu olay zamanlaması için güvenilen taraftır. Şifreli zarfı ve içeriği erkenden birlikte ifşa eden bir sunucu,
+anahtarın sahibi olan alıcıyla işbirliği yaparsa zaman kısıtını aşabilir.
+
+Alıcı anahtarı tek cihaza bağlıdır. Anahtar kaybolursa mevcut zarf açılamaz. Sahip, gelecekteki bir olay için
+eski alıcı bağını kaldırıp yeni davet, cihaz anahtarı ve zarf hazırlayabilir. Olay sırasında anahtar değişimi yoktur.
+Hazırlanmış zarfı olan emanet düzenlenmeden önce ilgili atamalar kaldırılır, güncellemeden sonra yeni zarflar hazırlanır.
+Aktiflik bildirimi veya atama iptali sonraki erişimleri kapatabilir. Alıcının önceden çözdüğü içerik geri alınamaz.
