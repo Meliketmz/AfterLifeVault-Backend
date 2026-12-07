@@ -31,10 +31,15 @@ Bu belge mevcut FastAPI kodunda tanımlı HTTP uç noktalarını, istek ve yanı
 | GET | `/api/vault-items/{item_id}` | Evet | 200 |
 | PUT | `/api/vault-items/{item_id}` | Evet | 200 |
 | DELETE | `/api/vault-items/{item_id}` | Evet | 204 |
-| POST | `/api/recipients` | Evet | 201 |
+| GET, POST | `/api/trusted-contacts` | Evet | 200, 201 |
+| PUT, DELETE | `/api/trusted-contacts/{contact_id}` | Evet | 200, 204 |
+| POST | `/api/recipients` | Evet | 200, 201 |
 | GET | `/api/recipients` | Evet | 200 |
 | GET | `/api/recipients/{recipient_id}` | Evet | 200 |
+| PUT | `/api/recipients/{recipient_id}` | Evet | 200 |
 | DELETE | `/api/recipients/{recipient_id}` | Evet | 204 |
+| GET | `/api/recipient-assignments/catalog` ve `/api/recipient-assignments/{recipient_id}` | Evet | 200 |
+| PUT, DELETE | `/api/recipient-assignments/{recipient_id}/{item_id}` | Evet | 204 |
 | POST | `/api/access-codes` | Evet | 201 |
 | GET | `/api/access-codes` | Evet | 200 |
 | GET | `/api/access-codes/{access_code_id}` | Evet | 200 |
@@ -360,6 +365,22 @@ PostgreSQL, sentetik hesaplar, geçici TLS sertifikası ve döngü adresiyle
 sözleşme testine hizmet eder. Android HTTPS testinde güvenilen sertifika
 yalnızca bu test istemcisinde yüklenir.
 
+## Vekiller
+
+`GET/POST /api/trusted-contacts` ve `PUT/DELETE /api/trusted-contacts/{contact_id}`
+yalnızca eser sahibinin JWT'siyle kullanılır. İstek alanları `name` ve
+`email`. Yanıtta bunlara ek olarak `id` ve `status: "draft"` döner.
+Aynı ad ve normalize e-postayla tekrarlanan oluşturma aynı kaydı `200`
+ile döndürür. Aynı adres farklı adla kullanılırsa `409` döner.
+
+Vekil, hareketsizlik onayı için seçilen kişidir. Alıcı, bir emanete
+açıkça atanabilen kişidir. Aynı e-posta ayrı rol kayıtlarında bulunabilir.
+Davet gönderimi, doğrulanmış durum ve onay işlemleri bu fazda yoktur.
+Sonraki fazda süreli, tek kullanımlık, özet olarak saklanan davet
+kanıtının belirli kişi ve role bağlanması gerekir. Onaylar yalnızca
+doğrulanmış vekilden, belirli bir olay için ve tekrar onayı önleyen
+benzersiz bir ilişkiyle kabul edilmelidir.
+
 ## Alıcılar
 
 Tüm alıcı uç noktaları JWT ister. Alıcılar token sahibine bağlanır.
@@ -407,7 +428,32 @@ yoktur. Başarılı yanıt `200` ve alıcı dizisidir; kayıt yoksa `[]`.
 - Veritabanı ilişkileri nedeniyle alıcı silinince ona bağlı erişim kodları da
   silinir.
 
-**Alıcı güncelleme uç noktası tanımlı değildir.**
+`PUT /api/recipients/{recipient_id}` ad ve e-postayı günceller.
+Aynı ad ve normalize e-postayla tekrarlanan oluşturma `200` ile aynı
+kaydı döndürür. Aynı adres farklı adla kullanılırsa `409` döner.
+Alıcının ataması veya erişim kodu varsa, bunlar kaldırılana kadar adres
+değişikliği `409` ile reddedilir. Ad değiştirilebilir. Alıcı silinince
+bağlı atama ve kodlar silinir, emanet korunur.
+
+## Emanet-alıcı atamaları
+
+Bu uç noktalar yalnızca hesap sahibine açıktır. Katalog ve atama listesi
+her kayıt için yalnızca `id` ve `category` döndürür. Bu fazda bağlanabilir
+type `encrypted_text`, kategori `messages` değeridir. Emanet içeriği,
+başlık ve anahtar yanıtta yer almaz. Katalog yalnızca sahibin etkin,
+kurtarma anahtarına bağlı şifreli metin kayıtlarını gösterir.
+
+- `GET /api/recipient-assignments/catalog` sahibin atanabilir emanetlerini döndürür.
+- `GET /api/recipient-assignments/{recipient_id}` o alıcıya yapılan atamaları döndürür.
+- `PUT/DELETE /api/recipient-assignments/{recipient_id}/{item_id}` atar veya
+  atamayı kaldırır. Aynı istek tekrarlandığında sonuç `204` döner.
+  Başka hesaba ait kimlikler veya alıcı yerine vekil kimliği `404` alır.
+
+`0004_recipient_assignments.sql` yeni ilişkide hesap kimliğini her iki
+yabancı anahtarın parçası yapar. Mevcut `VAULT_RECIPIENT` satırlarını ve
+önceden yinelenmiş alıcı kayıtlarını korur. Eski ilişkiler otomatik
+aktarılmaz. Bir atama veya erişim kodu emaneti açma, doğrulama, onay verme
+ya da anahtar alma izni sağlamaz.
 
 ## Erişim kodları
 
@@ -491,8 +537,8 @@ kullanıcıya aitse genel `404`; geçersiz alan/path değeri `422`.
 - Yeni şifreli emanet ve kurtarma API'leri yalnızca yalıtılmış testlerde açılır.
 - Erişim kodu uç noktaları kayıt yönetimi sunar; alıcı için kod doğrulama,
   kodu tüketme veya vault içeriğini serbest bırakma uç noktası tanımlı değildir.
-- `VAULT_RECIPIENT` ilişkisini yöneten HTTP uç noktası mevcut değildir.
-- Alıcı güncelleme, refresh/logout, parola sıfırlama, sayfalama ve yönetici
+- Eski `VAULT_RECIPIENT` ilişkisi uygulama atama API’sine alınmaz.
+- Refresh/logout, parola sıfırlama, sayfalama ve yönetici
   uç noktaları mevcut değildir.
 - Eski şemadaki sahibi atanmamış alıcılar otomatik olarak kullanıcıya bağlanmaz.
 

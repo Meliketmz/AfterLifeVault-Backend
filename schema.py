@@ -107,5 +107,8 @@ def create_schema(database: Database) -> None:
     with database.connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(SCHEMA_SQL)
-            for filename in ("0001_registration_proof.sql", "0002_encrypted_vault.sql", "0003_vault_recovery.sql"):
+            for filename in (
+                "0001_registration_proof.sql", "0002_encrypted_vault.sql",
+                "0003_vault_recovery.sql", "0004_recipient_assignments.sql",
+            ):
                 cursor.execute((migrations / filename).read_text(encoding="utf-8"))

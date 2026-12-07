@@ -1,11 +1,10 @@
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from database import Database
-from email_verification import normalize_email
+from people import PERSON_COLUMNS, PersonResponse, PersonWrite, lock_owner
 from security import get_current_user_id
 
 
@@ -13,61 +12,40 @@ router = APIRouter(prefix="/api/recipients", tags=["recipients"])
 database = Database()
 
 
-class RecipientCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=150)
-    email: str = Field(min_length=3, max_length=320)
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Ad boş bırakılamaz.")
-        return value.strip()
-
-    @field_validator("email")
-    @classmethod
-    def validate_email(cls, value: str) -> str:
-        return normalize_email(value)
+EMAIL_MATCH = '"OwnerUserId" = %s AND lower(btrim("Email")) = %s'
 
 
-class RecipientResponse(BaseModel):
-    id: UUID
-    name: str
-    email: str
-
-
-RECIPIENT_COLUMNS = """
-    "Id" AS id,
-    "Name" AS name,
-    "Email" AS email
-"""
-
-
-@router.post("", response_model=RecipientResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=PersonResponse, status_code=status.HTTP_201_CREATED)
 def create_recipient(
-    payload: RecipientCreate,
+    payload: PersonWrite, response: Response,
     owner_user_id: UUID = Depends(get_current_user_id),
 ) -> dict[str, Any]:
-    recipient = database.execute_returning(
-        f"""
-        INSERT INTO "RECIPIENT" ("OwnerUserId", "Name", "Email")
-        VALUES (%s, %s, %s)
-        RETURNING {RECIPIENT_COLUMNS}
-        """,
-        (owner_user_id, payload.name, payload.email),
-    )
-    if recipient is None:
-        raise HTTPException(status_code=500, detail="Alıcı kaydı oluşturulamadı.")
-    return recipient
+    with database.connection() as connection, connection.cursor() as cursor:
+        lock_owner(cursor, owner_user_id)
+        cursor.execute(
+            f'SELECT {PERSON_COLUMNS} FROM "RECIPIENT" WHERE {EMAIL_MATCH} ORDER BY "Id" LIMIT 2',
+            (owner_user_id, payload.email),
+        )
+        existing = cursor.fetchall()
+        if existing:
+            if len(existing) != 1 or existing[0]["name"] != payload.name:
+                raise HTTPException(status_code=409, detail="Bu adres zaten bir alıcıya ait.")
+            response.status_code = 200
+            return existing[0]
+        cursor.execute(
+            f'INSERT INTO "RECIPIENT" ("OwnerUserId", "Name", "Email") VALUES (%s, %s, %s) RETURNING {PERSON_COLUMNS}',
+            (owner_user_id, payload.name, payload.email),
+        )
+        return cursor.fetchone()
 
 
-@router.get("", response_model=list[RecipientResponse])
+@router.get("", response_model=list[PersonResponse])
 def list_recipients(
     owner_user_id: UUID = Depends(get_current_user_id),
 ) -> list[dict[str, Any]]:
     return database.fetch_all(
         f"""
-        SELECT {RECIPIENT_COLUMNS}
+        SELECT {PERSON_COLUMNS}
         FROM "RECIPIENT"
         WHERE "OwnerUserId" = %s
         ORDER BY "Name", "Id"
@@ -76,14 +54,14 @@ def list_recipients(
     )
 
 
-@router.get("/{recipient_id}", response_model=RecipientResponse)
+@router.get("/{recipient_id}", response_model=PersonResponse)
 def get_recipient(
     recipient_id: UUID,
     owner_user_id: UUID = Depends(get_current_user_id),
 ) -> dict[str, Any]:
     recipient = database.fetch_one(
         f"""
-        SELECT {RECIPIENT_COLUMNS}
+        SELECT {PERSON_COLUMNS}
         FROM "RECIPIENT"
         WHERE "Id" = %s AND "OwnerUserId" = %s
         """,
@@ -94,16 +72,51 @@ def get_recipient(
     return recipient
 
 
+@router.put("/{recipient_id}", response_model=PersonResponse)
+def update_recipient(
+    recipient_id: UUID, payload: PersonWrite, owner_user_id: UUID = Depends(get_current_user_id),
+) -> dict:
+    with database.connection() as connection, connection.cursor() as cursor:
+        lock_owner(cursor, owner_user_id)
+        cursor.execute(
+            'SELECT lower(btrim("Email")) AS email FROM "RECIPIENT" WHERE "Id" = %s AND "OwnerUserId" = %s',
+            (recipient_id, owner_user_id),
+        )
+        current = cursor.fetchone()
+        if current is None:
+            raise HTTPException(status_code=404, detail="Alıcı bulunamadı.")
+        if current["email"] != payload.email:
+            cursor.execute(
+                f'SELECT 1 FROM "RECIPIENT" WHERE {EMAIL_MATCH} AND "Id" <> %s LIMIT 1',
+                (owner_user_id, payload.email, recipient_id),
+            )
+            if cursor.fetchone():
+                raise HTTPException(status_code=409, detail="Bu adres zaten bir alıcıya ait.")
+            cursor.execute(
+                """SELECT 1 FROM "VAULT_RECIPIENT_ASSIGNMENT" WHERE "OwnerUserId" = %s AND "RecipientId" = %s
+                UNION ALL SELECT 1 FROM "ACCESS_CODE" WHERE "RecipientId" = %s
+                UNION ALL SELECT 1 FROM "VAULT_RECIPIENT" WHERE "RecipientId" = %s LIMIT 1""",
+                (owner_user_id, recipient_id, recipient_id, recipient_id),
+            )
+            if cursor.fetchone():
+                raise HTTPException(status_code=409, detail="Bağlı kayıtları kaldırmadan alıcının adresi değiştirilemez.")
+        cursor.execute(
+            f'UPDATE "RECIPIENT" SET "Name" = %s, "Email" = %s WHERE "Id" = %s AND "OwnerUserId" = %s '
+            f'RETURNING {PERSON_COLUMNS}', (payload.name, payload.email, recipient_id, owner_user_id),
+        )
+        return cursor.fetchone()
+
+
 @router.delete("/{recipient_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_recipient(
     recipient_id: UUID,
     owner_user_id: UUID = Depends(get_current_user_id),
 ) -> None:
-    recipient = database.execute_returning(
-        'DELETE FROM "RECIPIENT" '
-        'WHERE "Id" = %s AND "OwnerUserId" = %s '
-        'RETURNING "Id"',
-        (recipient_id, owner_user_id),
-    )
-    if recipient is None:
-        raise HTTPException(status_code=404, detail="Alıcı bulunamadı.")
+    with database.connection() as connection, connection.cursor() as cursor:
+        lock_owner(cursor, owner_user_id)
+        cursor.execute(
+            'DELETE FROM "RECIPIENT" WHERE "Id" = %s AND "OwnerUserId" = %s RETURNING "Id"',
+            (recipient_id, owner_user_id),
+        )
+        if cursor.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Alıcı bulunamadı.")

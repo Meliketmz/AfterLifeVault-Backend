@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database import Database
+from people import lock_owner
 from security import get_current_user_id
 
 
@@ -73,14 +74,6 @@ ACCESS_CODE_COLUMNS = """
 """
 
 
-def _ensure_recipient_exists(recipient_id: UUID, owner_user_id: UUID) -> None:
-    if database.fetch_one(
-        'SELECT 1 FROM "RECIPIENT" WHERE "Id" = %s AND "OwnerUserId" = %s',
-        (recipient_id, owner_user_id),
-    ) is None:
-        raise HTTPException(status_code=404, detail="Alıcı bulunamadı.")
-
-
 @router.post(
     "",
     response_model=AccessCodeResponse,
@@ -90,23 +83,18 @@ def create_access_code(
     payload: AccessCodeCreate,
     owner_user_id: UUID = Depends(get_current_user_id),
 ) -> dict:
-    _ensure_recipient_exists(payload.recipient_id, owner_user_id)
-    access_code = database.execute_returning(
-        f"""
-        INSERT INTO "ACCESS_CODE"
-            ("RecipientId", "CodeHash", "ExpiresAt")
-        VALUES (%s, %s, %s)
-        RETURNING {ACCESS_CODE_COLUMNS}
-        """,
-        (
-            payload.recipient_id,
-            payload.code_hash.strip(),
-            payload.expires_at,
-        ),
-    )
-    if access_code is None:
-        raise HTTPException(status_code=500, detail="Access code oluşturulamadı.")
-    return access_code
+    with database.connection() as connection, connection.cursor() as cursor:
+        lock_owner(cursor, owner_user_id)
+        cursor.execute(
+            f'''INSERT INTO "ACCESS_CODE" ("RecipientId", "CodeHash", "ExpiresAt")
+                SELECT "Id", %s, %s FROM "RECIPIENT" WHERE "Id" = %s AND "OwnerUserId" = %s
+                RETURNING {ACCESS_CODE_COLUMNS}''',
+            (payload.code_hash.strip(), payload.expires_at, payload.recipient_id, owner_user_id),
+        )
+        access_code = cursor.fetchone()
+        if access_code is None:
+            raise HTTPException(status_code=404, detail="Alıcı bulunamadı.")
+        return access_code
 
 
 @router.get("", response_model=list[AccessCodeResponse])

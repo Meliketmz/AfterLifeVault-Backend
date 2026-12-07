@@ -29,6 +29,7 @@ def seed_accounts(directory: Path) -> Path:
     ):
         raise ValueError("Use the isolated loopback test database.")
     schema = f"vault_https_{uuid4().hex}"
+    (directory / "schema.txt").write_text(schema, encoding="ascii")
     with psycopg.connect(dsn) as connection:
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
 

@@ -88,7 +88,10 @@ class AuthIntegrationTests(unittest.TestCase):
             create_schema(test_database)
         finally:
             test_database.close()
-        for name in ("auth", "email_verification", "security", "vault", "vault_recovery", "recipient", "access_code"):
+        for name in (
+            "auth", "email_verification", "security", "vault", "vault_recovery", "recipient",
+            "access_code", "trusted_contact", "recipient_assignment",
+        ):
             cls.addClassCleanup(importlib.import_module(name).database.close)
         cls.client = TestClient(app)
         cls.addClassCleanup(cls.client.close)

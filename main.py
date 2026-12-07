@@ -10,6 +10,8 @@ from auth import register
 from auth import router as auth_router
 from email_verification import router as email_verification_router
 from recipient import router as recipient_router
+from recipient_assignment import router as recipient_assignment_router
+from trusted_contact import router as trusted_contact_router
 from vault import create_vault_item, update_vault_item
 from vault import router as vault_router
 from vault_recovery import create_recovery
@@ -20,6 +22,8 @@ app.include_router(auth_router)
 app.include_router(access_code_router)
 app.include_router(email_verification_router)
 app.include_router(recipient_router)
+app.include_router(recipient_assignment_router)
+app.include_router(trusted_contact_router)
 app.include_router(vault_router)
 app.include_router(vault_recovery_router)
 
@@ -31,6 +35,11 @@ async def validation_error_handler(
     endpoint = request.scope.get("endpoint")
     if endpoint in (create_vault_item, update_vault_item, create_recovery):
         return JSONResponse(status_code=422, content={"detail": "Geçersiz şifreli emanet isteği."})
+    if any(
+        request.url.path == path or request.url.path.startswith(path + "/")
+        for path in ("/api/trusted-contacts", "/api/recipients", "/api/recipient-assignments", "/api/access-codes")
+    ):
+        return JSONResponse(status_code=422, content={"detail": "Geçersiz kişi veya atama isteği."})
     if endpoint is not register:
         return await request_validation_exception_handler(request, exc)
     details = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
