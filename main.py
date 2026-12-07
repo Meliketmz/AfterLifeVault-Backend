@@ -10,6 +10,7 @@ from auth import register
 from auth import router as auth_router
 from email_verification import router as email_verification_router
 from recipient import router as recipient_router
+from vault import create_vault_item, update_vault_item
 from vault import router as vault_router
 
 app = FastAPI(title="AfterLifeVault API")
@@ -24,7 +25,10 @@ app.include_router(vault_router)
 async def validation_error_handler(
     request: Request, exc: RequestValidationError,
 ) -> JSONResponse:
-    if request.scope.get("endpoint") is not register:
+    endpoint = request.scope.get("endpoint")
+    if endpoint in (create_vault_item, update_vault_item):
+        return JSONResponse(status_code=422, content={"detail": "Geçersiz şifreli emanet isteği."})
+    if endpoint is not register:
         return await request_validation_exception_handler(request, exc)
     details = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(details)})

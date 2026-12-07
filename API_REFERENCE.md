@@ -247,79 +247,83 @@ doğrulanmamış e-posta veya parolası tanımlanmamış eski kullanıcı için 
 }
 ```
 
-## Vault kayıtları
+## Şifreli metin emanetleri — Faz 2A
 
-Tüm vault uç noktaları JWT ister. Kayıt sahibinin UUID'si istek gövdesinden veya
-query parametresinden değil, doğrulanmış token'dan alınır.
+Uç noktalar yalnızca yalıtılmış test uygulamasında etkinleştirilir. Normal
+uygulama geçerli JWT ile `403`, geçersiz veya eksik JWT ile `401` döner.
+Kayıt sahibi doğrulanmış JWT'den alınır. Eski kayıtlar saklanır, bu API'de
+listelenmez ve bu API üzerinden değiştirilmez.
 
-### `POST /api/vault-items`
+| Yöntem | Yol | Başarı | Davranış |
+| --- | --- | --- | --- |
+| POST | `/api/vault-items` | 201 | Yeni UUIDv4 ile oluştur. Kimlik çakışmasında `409`. |
+| GET | `/api/vault-items` | 200 | Sahibin v1 kayıtlarını listele. Boşsa `[]`. |
+| GET | `/api/vault-items/{item_id}` | 200 | Şifreli zarfı getir. |
+| PUT | `/api/vault-items/{item_id}` | 200 | Yeni şifreli zarfla güncelle. Zarf içindeki UUID yol ile eşleşmelidir. |
+| DELETE | `/api/vault-items/{item_id}` | 204 | Şifreli kaydı sil. |
 
-İstek:
+Detay, güncelleme ve silme için başka hesaba ait, eski veya bulunamayan bir
+kimliğe genel `404` verilir. Oluşturma ve güncelleme isteklerinin tek alanı
+`content` (şifreli zarf) olmalıdır. Diğer alanlar ve geçersiz zarflar `422`
+ile reddedilir. Hata yanıtı gönderilen içeriği içermez. Yanıt alanları
+`id`, `owner_user_id`, `title`, `type`, `content` ve `status` olarak
+kalır. `title`, `type` ve `status` sunucunun yazdığı sırasıyla
+`Encrypted text`, `encrypted_text` ve `active` sabitleridir.
 
-```json
-{
-  "title": "Aileme mesaj",
-  "type": "message",
-  "content": "Saklanacak içerik",
-  "status": "active"
-}
+### Zarf ve metadata
+
+```text
+alv1.<uuid-v4>.<nonce-base64url>.<ciphertext-and-tag-base64url>.<wrapped-key-base64url>
 ```
 
-- `title`: string, 1–255 karakter, boş olamaz.
-- `type`: string, 1–50 karakter, boş olamaz.
-- `content`: string, en az 1 karakter, boş olamaz.
-- `status`: string, en fazla 30 karakter, boş olamaz; gönderilmezse `active`.
-- Alanlar boşluklardan oluşamaz. `content` için baş/son boşluklar saklanır.
-- `status` için enum veya iş akışı doğrulaması uygulanmaz.
+Başlık ile metin, istemcide UTF-8 JSON (`title`, `text`) olarak birlikte
+şifrelenir. Birlikte en fazla 64 KiB olabilirler. Her oluşturma ve düzenleme,
+CSPRNG'den yeni 256 bit içerik anahtarı ve 96 bit nonce alır. Bir içerik
+anahtarı tek bir kez AES-256-GCM şifrelemesi için kullanılır. Şifreli içerik
+sonunda 128 bit GCM etiketi taşır. AAD, kanonik UUID'lerle UTF-8 olarak
+`afterlife-vault|alv1|<sahip-uuid>|<emanet-uuid>` biçimindedir. İçerik
+anahtarı, hesap kapsamındaki 256 bit sarma anahtarıyla RFC 3394 AES-KW
+kullanılarak sarılır (40 bayt). Tüm ikili alanlar dolgusuz kanonik Base64URL
+ile kodlanır. Sunucu zarfın biçimini denetler. Şifreli içeriğin doğruluğunu
+yalnızca anahtarı tutan istemci GCM etiketiyle doğrulayabilir.
 
-Başarılı yanıt `201 Created`:
+Kullanıcının verdiği başlık ve özel kategori açık alanlara yazılmaz. Sunucu
+sahip ve emanet UUID'lerini, istemciye sabit olarak verilen metin türünü,
+kayıt sayısı ile yaklaşık içerik uzunluğunu ve istek zamanlarını görebilir.
+Gelecekte açık bir kategori veya başlık eklemek, içeriği okumadan kullanıcının
+durumu hakkında çıkarım yapılmasına izin verir.
 
-```json
-{
-  "id": "cd3af86a-2752-405a-875b-e2440f41a067",
-  "owner_user_id": "8e1de990-36c0-4b59-9db6-38e49fed1a08",
-  "title": "Aileme mesaj",
-  "type": "message",
-  "content": "Saklanacak içerik",
-  "status": "active"
-}
-```
+### Cihaz değişimi ve alıcı erişimi
 
-`owner_user_id` yanıt alanıdır; istekten kabul edilmez.
+Bu fazda sarma anahtarı sentetik testlerde bellekte üretilir. Anahtar kurtarma,
+kalıcı kullanıcı yüklemesi ve alıcıya anahtar aktarımı bu fazın dışında kalır.
 
-### `GET /api/vault-items`
+1. Kullanıcı kurulumu için cihazın rastgele 256 bit hesap sarma anahtarı ve
+   bağımsız 256 bit kurtarma sırrı üretmesi planlanır. Sürüm, hesap kimliği ve
+   rastgele salt ile HKDF-SHA-256 üzerinden bir kurtarma sarma anahtarı türetilir.
+   Hesap anahtarı bu anahtar ve AES-256-GCM ile şifrelenir. Sunucuya yalnızca
+   kurtarma zarfı ve açık sürüm, salt ve nonce yazılır. İlk yüklemeden önce
+   kullanıcının bağımsız kurtarma kopyasıyla açılış doğrulanır.
+2. Yeni cihaz, hesap doğrulamasından sonra kurtarma zarfını indirir ve
+   kullanıcının kurtarma sırrıyla yerel olarak açar. Android Keystore,
+   mevcut cihazdaki hesap anahtarı kopyasını korur. Kurtarma sırrı hiçbir
+   istekte taşınmaz. Cihaz ve kurtarma kopyaları birlikte kaybolursa destek
+   veya parola sıfırlama içeriği geri getiremez. Anahtar dönüşümü, sarılı içerik
+   anahtarlarını sürümlü ve doğrulanabilir biçimde güncelleyebilmelidir.
+3. Alıcının kimliği ve açık anahtarı doğrulandıktan sonra yalnızca yetkilendirilen
+   emanetin içerik anahtarı alıcıya özel bir HPKE zarfına yeniden sarılabilir.
+   Sahip, alıcı, emanet, anahtar sürümü ve paylaşım koşulları doğrulanabilir bir
+   izin kaydına bağlanmalıdır. Alıcıya hesap sarma anahtarı verilmez. Koşullu
+   paylaşım için anahtar teslimi ve iptal kuralları ayrı bir güvenlik incelemesi
+   gerektirir. Daha önce teslim edilen anahtar veya plaintext geri alınamaz.
 
-JWT sahibinin tüm kayıtlarını UUID sırasıyla döndürür. Query parametresi yoktur.
-Başarılı yanıt `200` ve kayıt dizisidir; kayıt yoksa `[]`.
-
-### `GET /api/vault-items/{item_id}`
-
-- Path parametresi `item_id`: UUID.
-- Başarılı yanıt `200` ve Vault yanıt nesnesi.
-- Kayıt bulunamazsa veya başka kullanıcıya aitse genel `404` yanıtı.
-
-### `PUT /api/vault-items/{item_id}`
-
-Tam güncellemedir; aşağıdaki alanların tümü zorunludur:
-
-```json
-{
-  "title": "Güncel başlık",
-  "type": "message",
-  "content": "Güncel içerik",
-  "status": "active"
-}
-```
-
-Alan sınırları `POST /api/vault-items` ile aynıdır; `status` güncellemede
-zorunludur. Başarılı yanıt `200` ve güncel Vault yanıt nesnesidir. Kayıt bulunamaz
-veya kullanıcıya ait değilse genel `404`.
-
-### `DELETE /api/vault-items/{item_id}`
-
-- Path parametresi `item_id`: UUID.
-- Başarılı silme `204 No Content` döner; gövde yoktur.
-- Kayıt bulunamaz veya kullanıcıya ait değilse genel `404`.
+Sunuma veya dağıtıma hazırlıkta önce eski kayıtları salt okunur envanterle
+belirleyin. `0002_encrypted_vault.sql` mevcut satırları değiştirmeden yeni
+bir sütun ekler. Onaylı hedefte migration, yedek ve geri dönüş adımları
+provadan geçtikten sonra uygulanmalıdır. Ayrı cihazlarda anahtar kurtarma,
+sahiplik, anahtar dönüşümü ve kayıp cihaz senaryoları doğrulanana kadar
+özellik kapalı kalmalıdır. Açmadan önce liste sayfalama sınırı, istek gövdesi
+sınırı ve hassas veri içermeyen gözlemleme ayarları doğrulanmalıdır.
 
 ## Alıcılar
 
@@ -449,7 +453,7 @@ kullanıcıya aitse genel `404`; geçersiz alan/path değeri `422`.
 
 - Vault kayıtları PostgreSQL'de saklanır ve API'de yalnızca JWT sahibi tarafından
   erişilebilir.
-- Vault `content` alanı uygulama katmanında şifrelenmez; JWT şifreleme değildir.
+- Yeni şifreli emanet API'si Faz 2A boyunca yalnızca sentetik testlerde açılır.
 - Erişim kodu uç noktaları kayıt yönetimi sunar; alıcı için kod doğrulama,
   kodu tüketme veya vault içeriğini serbest bırakma uç noktası tanımlı değildir.
 - `VAULT_RECIPIENT` ilişkisini yöneten HTTP uç noktası mevcut değildir.
@@ -469,7 +473,6 @@ Uygulamayı başlatmak ve API'leri kullanmak için:
   doğrulanmış gönderen için `MAIL_FROM`. Bu modda SMTP değişkenleri kullanılmaz.
 
 Tablo ve indeksleri oluşturmak veya güncellemek için `python init_db.py`
-çalıştırın. Bu komut `migrations/0001_registration_proof.sql` migration'ını da
-uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
+çalıştırın. Komut kayıt kanıtı ve şifreli emanet migration dosyalarını uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
 adresleri yeni bir kod ile kayıt kanıtı almalıdır.
 İlk e-posta doğrulama isteği SMTP sunucusuna erişebilmelidir.

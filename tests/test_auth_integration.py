@@ -1,3 +1,4 @@
+import base64
 import importlib
 import os
 import re
@@ -66,6 +67,7 @@ class AuthIntegrationTests(unittest.TestCase):
         from database import Database
         from main import app
         from schema import SCHEMA_SQL, create_schema
+        from vault import encrypted_vault_available
 
         cls.connection.execute(SCHEMA_SQL)
         cls.legacy_email = f"{uuid4().hex}@example.test"
@@ -87,8 +89,12 @@ class AuthIntegrationTests(unittest.TestCase):
             cls.addClassCleanup(importlib.import_module(name).database.close)
         cls.client = TestClient(app)
         cls.addClassCleanup(cls.client.close)
+        cls.app = app
+        cls.vault_flag = staticmethod(encrypted_vault_available)
 
     def setUp(self):
+        self.app.dependency_overrides[self.vault_flag] = lambda: True
+        self.addCleanup(self.app.dependency_overrides.pop, self.vault_flag, None)
         self.password = secrets.token_urlsafe(24)
         self.outbox = {}
         sender = patch("email_verification.get_email_sender")
@@ -340,8 +346,16 @@ class AuthIntegrationTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 401)
                     self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
 
+    @staticmethod
+    def encrypted_fixture(record_id=None):
+        # API zarfın şeklini denetler. AEAD doğrulaması Android istemcisinin sorumluluğundadır.
+        def segment(size):
+            return base64.urlsafe_b64encode(secrets.token_bytes(size)).decode("ascii").rstrip("=")
+
+        return {"content": f"alv1.{record_id or uuid4()}.{segment(12)}.{segment(32)}.{segment(40)}"}
+
     def create_owned_records(self, headers):
-        vault = {"title": "Synthetic item", "type": "message", "content": "Synthetic", "status": "active"}
+        vault = self.encrypted_fixture()
         recipient = {"name": "Synthetic Recipient", "email": self.email()}
         vault_response = self.client.post(VAULT, json=vault, headers=headers)
         recipient_response = self.client.post(RECIPIENTS, json=recipient, headers=headers)
@@ -388,3 +402,81 @@ class AuthIntegrationTests(unittest.TestCase):
         self.assertEqual(
             self.client.post(CODES, json=owner_records[CODES][1], headers=other).status_code, 404,
         )
+
+    def test_encrypted_crud_keeps_legacy_plaintext_out_of_api(self):
+        email = self.email()
+        account = self.create_account(email)
+        headers = self.authorization(email)
+        legacy_id = uuid4()
+        self.connection.execute(
+            'INSERT INTO "VAULT_ITEM" ("Id", "OwnerUserId", "Title", "Type", "Content") '
+            "VALUES (%s, %s, 'legacy', 'message', 'synthetic legacy text')",
+            (legacy_id, account["id"]),
+        )
+        legacy_path = f"{VAULT}/{legacy_id}"
+        self.assertEqual(self.client.get(VAULT, headers=headers).json(), [])
+        self.assertEqual(self.client.get(legacy_path, headers=headers).status_code, 404)
+        self.assertEqual(self.client.put(
+            legacy_path, json=self.encrypted_fixture(legacy_id), headers=headers,
+        ).status_code, 404)
+        self.assertEqual(self.client.delete(legacy_path, headers=headers).status_code, 404)
+        stored = self.connection.execute(
+            'SELECT "Content", "EncryptionVersion" FROM "VAULT_ITEM" WHERE "Id" = %s', (legacy_id,),
+        ).fetchone()
+        self.assertEqual(stored, ("synthetic legacy text", None))
+
+        body = self.encrypted_fixture()
+        created = self.client.post(VAULT, json=body, headers=headers)
+        self.assertEqual(created.status_code, 201)
+        record = created.json()
+        self.assertEqual(record["content"], body["content"])
+        self.assertEqual(record["owner_user_id"], account["id"])
+        self.assertEqual(record["title"], "Encrypted text")
+        path = f"{VAULT}/{record['id']}"
+        self.assertEqual(self.client.post(VAULT, json=body, headers=headers).status_code, 409)
+        self.assertEqual(self.client.get(path, headers=headers).json(), record)
+        self.assertEqual(self.client.get(VAULT, headers=headers).json(), [record])
+
+        self.assertEqual(self.client.put(path, json=self.encrypted_fixture(), headers=headers).status_code, 422)
+        revised = self.encrypted_fixture(record["id"])
+        updated = self.client.put(path, json=revised, headers=headers)
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json()["content"], revised["content"])
+        self.assertEqual(self.client.delete(path, headers=headers).status_code, 204)
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 404)
+        self.assertEqual(self.client.get(VAULT, headers=headers).json(), [])
+
+    def test_vault_rejects_invalid_envelopes_without_echoing_input(self):
+        email = self.email()
+        self.create_account(email)
+        headers = self.authorization(email)
+        valid = self.encrypted_fixture()
+        parts = valid["content"].split(".")
+        sentinel = "synthetic-sensitive-field"
+        invalid_bodies = (
+            {"content": sentinel},
+            {"text": sentinel},
+            {**valid, "title": sentinel},
+            {"content": ".".join(["alv2", *parts[1:]])},
+            {"content": ".".join([*parts[:2], "AA", *parts[3:]])},
+            {"content": ".".join([*parts[:2], parts[2] + "=", *parts[3:]])},
+            {"content": ".".join([*parts[:3], "AA", parts[4]])},
+            {"content": ".".join([*parts[:4], "AA"])},
+            {"content": "a" * 87521},
+        )
+        for i, body in enumerate(invalid_bodies):
+            with self.subTest(case=i):
+                response = self.client.post(VAULT, json=body, headers=headers)
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(sentinel, response.text)
+                self.assertNotIn('"input"', response.text)
+        self.assertEqual(self.client.get(VAULT, headers=headers).json(), [])
+
+    def test_vault_is_closed_without_test_override(self):
+        email = self.email()
+        self.create_account(email)
+        headers = self.authorization(email)
+        self.app.dependency_overrides.pop(self.vault_flag)
+        self.assertEqual(self.client.get(VAULT).status_code, 401)
+        self.assertEqual(self.client.get(VAULT, headers=headers).status_code, 403)
+        self.assertEqual(self.client.post(VAULT, json=self.encrypted_fixture(), headers=headers).status_code, 403)

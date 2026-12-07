@@ -102,9 +102,10 @@ CREATE INDEX IF NOT EXISTS access_code_active_idx
 
 
 def create_schema(database: Database) -> None:
-    """Create the base schema and apply the registration proof migration."""
-    migration = Path(__file__).with_name("migrations") / "0001_registration_proof.sql"
+    """Create the base schema and apply the versioned migrations."""
+    migrations = Path(__file__).with_name("migrations")
     with database.connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(SCHEMA_SQL)
-            cursor.execute(migration.read_text(encoding="utf-8"))
+            for filename in ("0001_registration_proof.sql", "0002_encrypted_vault.sql"):
+                cursor.execute((migrations / filename).read_text(encoding="utf-8"))
