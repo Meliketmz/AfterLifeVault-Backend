@@ -42,6 +42,7 @@ def environment():
                 "EMAIL_VERIFICATION_SECRET": secrets.token_urlsafe(32),
             }):
                 import main
+                import activity_control
                 import recipient
                 import trusted_contact
                 import recipient_assignment
@@ -67,7 +68,7 @@ def environment():
                             kwargs["headers"] = {"Authorization": f"Bearer {tokens[current['id']]}"}
                         return super().request(*args, **kwargs)
 
-                modules = (recipient, trusted_contact, recipient_assignment, access_code, person_invitation, security)
+                modules = (recipient, trusted_contact, recipient_assignment, access_code, person_invitation, activity_control, security)
                 with ExitStack() as stack:
                     for module in modules:
                         stack.enter_context(patch.object(module, "database", db))

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 from pathlib import Path
 from uuid import uuid4
+from unittest.mock import patch
 
 import psycopg
 import uvicorn
@@ -64,21 +65,23 @@ def seed_accounts(directory: Path) -> Path:
     return fixture
 
 
+class SyntheticSender:
+    def __init__(self):
+        self.outbox = []
+
+    def send(self, *, recipients, subject, body):
+        if not recipients.endswith("@example.test") and not recipients.endswith("@vault.example.test"):
+            raise ValueError("Only synthetic test addresses are allowed.")
+        self.outbox.append(body)
+
+
 def prepare_invitation_test(account: dict) -> dict:
     from fastapi.testclient import TestClient
     from main import app
     import email_verification
     import person_invitation
 
-    outbox = []
-
-    class TestSender:
-        def send(self, *, recipients, subject, body):
-            if not recipients.endswith("@example.test"):
-                raise ValueError("Only synthetic test addresses are allowed.")
-            outbox.append(body)
-
-    sender = TestSender()
+    sender = SyntheticSender()
     person_invitation.get_email_sender = lambda: sender
     email_verification.get_email_sender = lambda: sender
     with TestClient(app) as client:
@@ -98,9 +101,47 @@ def prepare_invitation_test(account: dict) -> dict:
         person_id = contact.json()["id"]
         client.post(f"/api/person-invitations/trusted-contacts/{person_id}", headers=headers).raise_for_status()
     return {
-        "invitation_id": re.search(r"Davet kimliği: ([0-9a-f-]{36})", outbox[0])[1],
-        "code": re.search(r"Doğrulama kodu: ([0-9]{6})", outbox[0])[1],
+        "invitation_id": re.search(r"Davet kimliği: ([0-9a-f-]{36})", sender.outbox[0])[1],
+        "code": re.search(r"Doğrulama kodu: ([0-9]{6})", sender.outbox[0])[1],
     }
+
+
+def prepare_activity_test(account: dict) -> list[dict]:
+    from fastapi.testclient import TestClient
+    import activity_control
+    import person_invitation
+    from main import app
+
+    sender = SyntheticSender()
+    activity_control.get_email_sender = lambda: sender
+    person_invitation.get_email_sender = lambda: sender
+    start = datetime.now(timezone.utc) - timedelta(days=8)
+    with TestClient(app) as client:
+        login = client.post("/api/auth/login", json=account)
+        login.raise_for_status()
+        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+        for _ in range(2):
+            contact = client.post("/api/trusted-contacts", headers=headers,
+                                  json={"name": "Sentetik vekil", "email": f"{uuid4()}@example.test"})
+            contact.raise_for_status()
+            person_id = contact.json()["id"]
+            client.post(f"/api/person-invitations/trusted-contacts/{person_id}", headers=headers).raise_for_status()
+            body = sender.outbox[-1]
+            client.post("/api/person-invitations/verify", json={
+                "invitation_id": re.search(r"Davet kimliği: ([0-9a-f-]{36})", body)[1],
+                "code": re.search(r"Doğrulama kodu: ([0-9]{6})", body)[1],
+            }).raise_for_status()
+        with patch.object(activity_control, "now_utc", return_value=start):
+            client.put("/api/activity-control", headers=headers, json={"interval_days": 7, "waiting_days": 1}).raise_for_status()
+        with patch.object(activity_control, "now_utc", return_value=start + timedelta(days=7)):
+            activity_control.run_due_checks()
+        activity_control.run_due_checks()
+    return [
+        {"event_id": re.search(r"Olay kimliği: ([0-9a-f-]{36})", body)[1],
+         "approval_id": re.search(r"Onay kimliği: ([0-9a-f-]{36})", body)[1],
+         "code": re.search(r"Onay kodu: ([0-9]{12})", body)[1]}
+        for body in sender.outbox if "Onay kodu:" in body
+    ]
 
 
 def make_certificate(directory: Path) -> tuple[Path, Path]:
@@ -133,6 +174,7 @@ def main() -> None:
     app.dependency_overrides[encrypted_vault_available] = lambda: True
     accounts = json.loads(fixture.read_text(encoding="utf-8"))
     invitation = prepare_invitation_test(accounts[1]) if os.getenv("AFTERLIFE_PERSON_INVITATION_FIXTURE") == "1" else None
+    activity = prepare_activity_test(accounts[0]) if os.getenv("AFTERLIFE_ACTIVITY_FIXTURE") == "1" else None
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -143,6 +185,7 @@ def main() -> None:
             "certificate": str(cert),
             "accounts": accounts,
             "invitation": invitation,
+            "activity": activity,
         }), encoding="utf-8")
         fixture.unlink()
         config = uvicorn.Config(app, ssl_certfile=str(cert), ssl_keyfile=str(private_key), access_log=False)

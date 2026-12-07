@@ -580,3 +580,24 @@ Tablo ve indeksleri oluşturmak veya güncellemek için `python init_db.py`
 migration dosyalarını uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
 adresleri yeni bir kod ile kayıt kanıtı almalıdır.
 İlk e-posta doğrulama isteği SMTP sunucusuna erişebilmelidir.
+
+## Aktiflik kontrolü ve olay bazlı vekil onayı
+
+| İşlem | Yetki | Sonuç |
+| --- | --- | --- |
+| `GET /api/activity-control` | Hesap sahibi JWT | Ayarlar ve mevcut olay özeti |
+| `PUT /api/activity-control` | Hesap sahibi JWT | `interval_days` (7, 14, 30, 60, 90) ve `waiting_days` (1, 3, 7, 14, 30) |
+| `POST /api/activity-control/active` | Hesap sahibi JWT | Sunucu saatiyle aktifliği doğrular, bekleyen olayı ve onaylarını iptal eder |
+| `POST /api/activity-control/approve` | E-postadaki `event_id`, `approval_id`, 12 haneli `code` | 204. Authorization başlığı kabul edilmez |
+
+İlk ayar kaydı takibi başlatır. Açık olayın bekleme süresi o olay için sabit kalır.
+Sunucu `last_active_at`, `next_check_at`, `reminder_sent_at`, `wait_until` ve onay sayılarını döndürür.
+Durumlar `unconfigured`, `scheduled`, `waiting`, `approvals` ve `approved`.
+Beş hatalı deneme onay kodunu kilitler. Kod gönderimden sonra 7 gün geçerlidir ve bir kez kullanılabilir.
+Adres değişikliği veya davet doğrulamasının kaldırılması ilgili vekilin açık olaydaki sayılan onayını geçersizleştirir.
+İki farklı uygun vekilin onayı yalnızca olay durumunu değiştirir.
+
+`0006_activity_control.sql` sonrasında zamanlayıcı `python -B -m activity_control` komutunu periyodik olarak çalıştırır.
+Sağlayıcı hatası sonraki çalıştırmada yeniden denenir. Hatırlatma gönderilemezse bekleme süresi başlamaz.
+Bildirim sağlayıcısının isteği kabul edip yanıtı kaybettiği durumda yeniden deneme aynı kodu içeren ikinci bir e-posta üretebilir.
+Canlı zamanlayıcı kurulumundan önce test ortamında Brevo teslimatı ve çalışma aralığı ayrıca doğrulanmalıdır.

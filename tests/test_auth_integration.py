@@ -83,16 +83,18 @@ class AuthIntegrationTests(unittest.TestCase):
             (cls.legacy_email,),
         )
         test_database = Database()
-        try:
-            create_schema(test_database)
-            create_schema(test_database)
-        finally:
-            test_database.close()
+        cls.addClassCleanup(test_database.close)
+        create_schema(test_database)
+        create_schema(test_database)
         for name in (
             "auth", "email_verification", "security", "vault", "vault_recovery", "recipient",
-            "access_code", "trusted_contact", "recipient_assignment", "person_invitation",
+            "access_code", "trusted_contact", "recipient_assignment", "person_invitation", "activity_control",
         ):
-            cls.addClassCleanup(importlib.import_module(name).database.close)
+            router_database = Database()
+            cls.addClassCleanup(router_database.close)
+            binding = patch.object(importlib.import_module(name), "database", router_database)
+            binding.start()
+            cls.addClassCleanup(binding.stop)
         cls.client = TestClient(app)
         cls.addClassCleanup(cls.client.close)
         cls.app = app
