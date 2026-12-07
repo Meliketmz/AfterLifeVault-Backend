@@ -1,13 +1,13 @@
-import base64
-import binascii
+from dataclasses import dataclass
+from hashlib import sha256
 import re
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database import Database
-from security import get_current_user_id
+from vault_recovery import decode_segment, find_recovery, get_vault_owner
 
 
 router = APIRouter(prefix="/api/vault-items", tags=["vault"])
@@ -17,19 +17,9 @@ ENCRYPTED_TYPE = "encrypted_text"
 ENCRYPTED_TITLE = "Encrypted text"
 MAX_PLAINTEXT_BYTES = 64 * 1024
 MAX_ENVELOPE_LENGTH = 87520
-BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
-
-
-def _decode_segment(segment: str) -> bytes:
-    if not BASE64URL.fullmatch(segment):
-        raise ValueError("Geçersiz Base64URL alanı.")
-    try:
-        decoded = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
-    except (ValueError, binascii.Error):
-        raise ValueError("Geçersiz Base64URL alanı.") from None
-    if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != segment:
-        raise ValueError("Base64URL alanı kanonik olmalıdır.")
-    return decoded
+REVISION_SQL = """encode(sha256(convert_to("Content", 'UTF8')), 'hex')"""
+OWNER_SCOPE_SQL = '"Id" = %s AND "OwnerUserId" = %s AND "AccountKeyId" = %s AND "EncryptionVersion" = 1'
+ETAG_PATTERN = re.compile(r'"([a-f0-9]{64})"')
 
 
 class EncryptedVaultWrite(BaseModel):
@@ -50,9 +40,9 @@ class EncryptedVaultWrite(BaseModel):
             raise ValueError("Geçersiz emanet kimliği.") from None
         if str(parsed_id) != record_id or parsed_id.version != 4:
             raise ValueError("Emanet kimliği kanonik UUIDv4 olmalıdır.")
-        if len(_decode_segment(nonce)) != 12 or len(_decode_segment(wrapped_key)) != 40:
+        if len(decode_segment(nonce)) != 12 or len(decode_segment(wrapped_key)) != 40:
             raise ValueError("Nonce veya sarılı anahtar uzunluğu geçersiz.")
-        if not 17 <= len(_decode_segment(ciphertext)) <= MAX_PLAINTEXT_BYTES + 16:
+        if not 17 <= len(decode_segment(ciphertext)) <= MAX_PLAINTEXT_BYTES + 16:
             raise ValueError("Şifreli içerik uzunluğu geçersiz.")
         return value
 
@@ -80,88 +70,117 @@ VAULT_ITEM_COLUMNS = """
 """
 
 
-def encrypted_vault_available() -> bool:
-    # Kurtarma ve alıcı anahtarları hazır olana kadar yalnızca testler bu bağımlılığı değiştirir.
-    return False
+@dataclass(frozen=True)
+class VaultAccess:
+    owner_id: UUID
+    key_id: UUID
 
 
-def get_vault_owner(
-    user_id: UUID = Depends(get_current_user_id),
-    available: bool = Depends(encrypted_vault_available),
-) -> UUID:
-    if not available:
-        raise HTTPException(status_code=403, detail="Şifreli emanet erişimi henüz etkin değil.")
-    return user_id
+def get_vault_access(owner_id: UUID = Depends(get_vault_owner)) -> VaultAccess:
+    record = find_recovery(owner_id)
+    if record is None:
+        raise HTTPException(status_code=409, detail="Önce kurtarma anahtarı kurulmalıdır.")
+    return VaultAccess(owner_id, record["key_id"])
 
 
-@router.post("", response_model=VaultItemResponse, status_code=status.HTTP_201_CREATED)
-def create_vault_item(payload: EncryptedVaultWrite, owner_user_id: UUID = Depends(get_vault_owner)) -> dict:
-    item = database.execute_returning(
-        f"""
-        INSERT INTO "VAULT_ITEM"
-            ("Id", "OwnerUserId", "Title", "Type", "Content", "Status", "EncryptionVersion")
-        VALUES (%s, %s, %s, %s, %s, 'active', 1)
-        ON CONFLICT ("Id") DO NOTHING
-        RETURNING {VAULT_ITEM_COLUMNS}
-        """,
-        (payload.record_id, owner_user_id, ENCRYPTED_TITLE, ENCRYPTED_TYPE, payload.content),
-    )
-    if item is None:
-        raise HTTPException(status_code=409, detail="Emanet oluşturulamadı.")
+def item_headers(response: Response, item: dict) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["ETag"] = '"' + sha256(item["content"].encode("utf-8")).hexdigest() + '"'
     return item
 
 
+def expected_revision(if_match: str | None) -> str:
+    if if_match is None:
+        raise HTTPException(status_code=428, detail="Emanet sürümü gerekli.")
+    match = ETAG_PATTERN.fullmatch(if_match)
+    if match is None:
+        raise HTTPException(status_code=422, detail="Emanet sürümü geçersiz.")
+    return match[1]
+
+
+def reject_stale_mutation(item_id: UUID, access: VaultAccess) -> None:
+    item = database.fetch_one(
+        f'SELECT 1 FROM "VAULT_ITEM" WHERE {OWNER_SCOPE_SQL}',
+        (item_id, access.owner_id, access.key_id),
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Emanet bulunamadı.")
+    raise HTTPException(status_code=412, detail="Emanet sürümü değişti.")
+
+
+@router.post("", response_model=VaultItemResponse, status_code=status.HTTP_201_CREATED)
+def create_vault_item(
+    payload: EncryptedVaultWrite, response: Response, access: VaultAccess = Depends(get_vault_access),
+) -> dict:
+    item = database.execute_returning(
+        f"""
+        INSERT INTO "VAULT_ITEM"
+            ("Id", "OwnerUserId", "Title", "Type", "Content", "Status", "AccountKeyId", "EncryptionVersion")
+        VALUES (%s, %s, %s, %s, %s, 'active', %s, 1)
+        ON CONFLICT ("Id") DO NOTHING
+        RETURNING {VAULT_ITEM_COLUMNS}
+        """,
+        (payload.record_id, access.owner_id, ENCRYPTED_TITLE, ENCRYPTED_TYPE, payload.content, access.key_id),
+    )
+    if item is None:
+        raise HTTPException(status_code=409, detail="Emanet oluşturulamadı.")
+    return item_headers(response, item)
+
+
 @router.get("", response_model=list[VaultItemResponse])
-def list_vault_items(owner_user_id: UUID = Depends(get_vault_owner)) -> list[dict]:
+def list_vault_items(response: Response, access: VaultAccess = Depends(get_vault_access)) -> list[dict]:
+    response.headers["Cache-Control"] = "no-store"
     return database.fetch_all(
         f"""
         SELECT {VAULT_ITEM_COLUMNS} FROM "VAULT_ITEM"
-        WHERE "OwnerUserId" = %s AND "EncryptionVersion" = 1
+        WHERE "OwnerUserId" = %s AND "AccountKeyId" = %s AND "EncryptionVersion" = 1
         ORDER BY "Id"
         """,
-        (owner_user_id,),
+        (access.owner_id, access.key_id),
     )
 
 
 @router.get("/{item_id}", response_model=VaultItemResponse)
-def get_vault_item(item_id: UUID, owner_user_id: UUID = Depends(get_vault_owner)) -> dict:
+def get_vault_item(item_id: UUID, response: Response, access: VaultAccess = Depends(get_vault_access)) -> dict:
     item = database.fetch_one(
         f"""
         SELECT {VAULT_ITEM_COLUMNS} FROM "VAULT_ITEM"
-        WHERE "Id" = %s AND "OwnerUserId" = %s AND "EncryptionVersion" = 1
+        WHERE {OWNER_SCOPE_SQL}
         """,
-        (item_id, owner_user_id),
+        (item_id, access.owner_id, access.key_id),
     )
     if item is None:
         raise HTTPException(status_code=404, detail="Emanet bulunamadı.")
-    return item
+    return item_headers(response, item)
 
 
 @router.put("/{item_id}", response_model=VaultItemResponse)
 def update_vault_item(
-    item_id: UUID, payload: EncryptedVaultWrite, owner_user_id: UUID = Depends(get_vault_owner),
+    item_id: UUID, payload: EncryptedVaultWrite, response: Response,
+    access: VaultAccess = Depends(get_vault_access), if_match: str | None = Header(default=None),
 ) -> dict:
     if payload.record_id != item_id:
         raise HTTPException(status_code=422, detail="Şifreli zarf ve URL kimliği eşleşmiyor.")
     item = database.execute_returning(
         f"""
         UPDATE "VAULT_ITEM" SET "Content" = %s
-        WHERE "Id" = %s AND "OwnerUserId" = %s AND "EncryptionVersion" = 1
+        WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s
         RETURNING {VAULT_ITEM_COLUMNS}
         """,
-        (payload.content, item_id, owner_user_id),
+        (payload.content, item_id, access.owner_id, access.key_id, expected_revision(if_match)),
     )
     if item is None:
-        raise HTTPException(status_code=404, detail="Emanet bulunamadı.")
-    return item
+        reject_stale_mutation(item_id, access)
+    return item_headers(response, item)
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_vault_item(item_id: UUID, owner_user_id: UUID = Depends(get_vault_owner)) -> None:
+def delete_vault_item(
+    item_id: UUID, access: VaultAccess = Depends(get_vault_access), if_match: str | None = Header(default=None),
+) -> None:
     item = database.execute_returning(
-        'DELETE FROM "VAULT_ITEM" WHERE "Id" = %s AND "OwnerUserId" = %s AND "EncryptionVersion" = 1 '
-        'RETURNING "Id"',
-        (item_id, owner_user_id),
+        f'DELETE FROM "VAULT_ITEM" WHERE {OWNER_SCOPE_SQL} AND {REVISION_SQL} = %s RETURNING "Id"',
+        (item_id, access.owner_id, access.key_id, expected_revision(if_match)),
     )
     if item is None:
-        raise HTTPException(status_code=404, detail="Emanet bulunamadı.")
+        reject_stale_mutation(item_id, access)

@@ -247,20 +247,21 @@ doğrulanmamış e-posta veya parolası tanımlanmamış eski kullanıcı için 
 }
 ```
 
-## Şifreli metin emanetleri — Faz 2A
+## Şifreli metin emanetleri — Faz 2B
 
 Uç noktalar yalnızca yalıtılmış test uygulamasında etkinleştirilir. Normal
 uygulama geçerli JWT ile `403`, geçersiz veya eksik JWT ile `401` döner.
-Kayıt sahibi doğrulanmış JWT'den alınır. Eski kayıtlar saklanır, bu API'de
-listelenmez ve bu API üzerinden değiştirilmez.
+Kayıt sahibi doğrulanmış JWT'den alınır. Metin emanetleri, hesabın kurulu
+kurtarma anahtarı kaydına bağlanır. Kurulum yoksa emanet uç noktaları `409`
+verir. Eski kayıtlar saklanır, bu API'de listelenmez ve değiştirilmez.
 
 | Yöntem | Yol | Başarı | Davranış |
 | --- | --- | --- | --- |
 | POST | `/api/vault-items` | 201 | Yeni UUIDv4 ile oluştur. Kimlik çakışmasında `409`. |
 | GET | `/api/vault-items` | 200 | Sahibin v1 kayıtlarını listele. Boşsa `[]`. |
 | GET | `/api/vault-items/{item_id}` | 200 | Şifreli zarfı getir. |
-| PUT | `/api/vault-items/{item_id}` | 200 | Yeni şifreli zarfla güncelle. Zarf içindeki UUID yol ile eşleşmelidir. |
-| DELETE | `/api/vault-items/{item_id}` | 204 | Şifreli kaydı sil. |
+| PUT | `/api/vault-items/{item_id}` | 200 | Açılan sürümü `If-Match` ile gönder ve yeni şifreli zarfla güncelle. Zarf UUID’si yol ile eşleşmelidir. |
+| DELETE | `/api/vault-items/{item_id}` | 204 | Açılan sürümü `If-Match` ile gönder ve şifreli kaydı sil. |
 
 Detay, güncelleme ve silme için başka hesaba ait, eski veya bulunamayan bir
 kimliğe genel `404` verilir. Oluşturma ve güncelleme isteklerinin tek alanı
@@ -269,6 +270,11 @@ ile reddedilir. Hata yanıtı gönderilen içeriği içermez. Yanıt alanları
 `id`, `owner_user_id`, `title`, `type`, `content` ve `status` olarak
 kalır. `title`, `type` ve `status` sunucunun yazdığı sırasıyla
 `Encrypted text`, `encrypted_text` ve `active` sabitleridir.
+
+Oluşturma, detay ve güncelleme yanıtı, şifreli zarfın UTF-8 baytlarının
+SHA-256 özetini tırnak içinde `ETag` olarak taşır. Okunan zarf değiştiyse
+güncelleme ve silme isteği `412`, `If-Match` eksikse `428` alır.
+İstemci yeni sürümü yeniden okumadan eski taslağı sunucuya yazmaz.
 
 ### Zarf ve metadata
 
@@ -293,37 +299,66 @@ kayıt sayısı ile yaklaşık içerik uzunluğunu ve istek zamanlarını göreb
 Gelecekte açık bir kategori veya başlık eklemek, içeriği okumadan kullanıcının
 durumu hakkında çıkarım yapılmasına izin verir.
 
-### Cihaz değişimi ve alıcı erişimi
+### Kurtarma API’si
 
-Bu fazda sarma anahtarı sentetik testlerde bellekte üretilir. Anahtar kurtarma,
-kalıcı kullanıcı yüklemesi ve alıcıya anahtar aktarımı bu fazın dışında kalır.
+| Yöntem | Yol | Başarı | Davranış |
+| --- | --- | --- | --- |
+| GET | `/api/vault-recovery` | 200 | JWT sahibinin zarfını döndürür. Henüz kurulum yoksa `envelope: null`. |
+| PUT | `/api/vault-recovery` | 200 | İlk zarfı kurar. Tam olarak aynı zarf tekrar gönderilirse başarı döner. |
 
-1. Kullanıcı kurulumu için cihazın rastgele 256 bit hesap sarma anahtarı ve
-   bağımsız 256 bit kurtarma sırrı üretmesi planlanır. Sürüm, hesap kimliği ve
-   rastgele salt ile HKDF-SHA-256 üzerinden bir kurtarma sarma anahtarı türetilir.
-   Hesap anahtarı bu anahtar ve AES-256-GCM ile şifrelenir. Sunucuya yalnızca
-   kurtarma zarfı ve açık sürüm, salt ve nonce yazılır. İlk yüklemeden önce
-   kullanıcının bağımsız kurtarma kopyasıyla açılış doğrulanır.
-2. Yeni cihaz, hesap doğrulamasından sonra kurtarma zarfını indirir ve
-   kullanıcının kurtarma sırrıyla yerel olarak açar. Android Keystore,
-   mevcut cihazdaki hesap anahtarı kopyasını korur. Kurtarma sırrı hiçbir
-   istekte taşınmaz. Cihaz ve kurtarma kopyaları birlikte kaybolursa destek
-   veya parola sıfırlama içeriği geri getiremez. Anahtar dönüşümü, sarılı içerik
-   anahtarlarını sürümlü ve doğrulanabilir biçimde güncelleyebilmelidir.
-3. Alıcının kimliği ve açık anahtarı doğrulandıktan sonra yalnızca yetkilendirilen
-   emanetin içerik anahtarı alıcıya özel bir HPKE zarfına yeniden sarılabilir.
-   Sahip, alıcı, emanet, anahtar sürümü ve paylaşım koşulları doğrulanabilir bir
-   izin kaydına bağlanmalıdır. Alıcıya hesap sarma anahtarı verilmez. Koşullu
-   paylaşım için anahtar teslimi ve iptal kuralları ayrı bir güvenlik incelemesi
-   gerektirir. Daha önce teslim edilen anahtar veya plaintext geri alınamaz.
+Yanıt alanları `owner_user_id` ve `envelope` değerleridir. Başarılı yanıtlar
+`Cache-Control: no-store` taşır. PUT yalnızca `envelope` alanını kabul eder.
+Farklı bir zarf mevcut kaydı değiştiremez. Başka hesapta kullanılan anahtar
+kimliği de reddedilir. İki durumda da `409` döner. Geçersiz istek `422`,
+hazır olmayan kurtarma şeması `503` verir. Kurtarma anahtarı yenileme ve
+silme için uç nokta yoktur.
 
-Sunuma veya dağıtıma hazırlıkta önce eski kayıtları salt okunur envanterle
-belirleyin. `0002_encrypted_vault.sql` mevcut satırları değiştirmeden yeni
-bir sütun ekler. Onaylı hedefte migration, yedek ve geri dönüş adımları
-provadan geçtikten sonra uygulanmalıdır. Ayrı cihazlarda anahtar kurtarma,
-sahiplik, anahtar dönüşümü ve kayıp cihaz senaryoları doğrulanana kadar
-özellik kapalı kalmalıdır. Açmadan önce liste sayfalama sınırı, istek gövdesi
-sınırı ve hassas veri içermeyen gözlemleme ayarları doğrulanmalıdır.
+```text
+alr1.<anahtar-uuid-v4>.<salt-base64url>.<nonce-base64url>.<ciphertext-and-tag-base64url>
+```
+
+- İstemci bağımsız ve rastgele 256 bit hesap anahtarı ve 256 bit kurtarma
+  sırrı üretir. Kullanıcıya bir kez `ALR1-<base64url>` olarak gösterir ve
+  kurulum yazılmadan önce anahtarı yeniden girmesini ister.
+- HKDF-SHA-256 ile kurtarma sarma anahtarı türetilir. Salt 32 bayt,
+  nonce 12 bayttır. AES-256-GCM ile sarılan 32 baytlık hesap anahtarı,
+  16 baytlık GCM etiketiyle birlikte 48 bayt yer kaplar. HKDF info ve
+  GCM AAD UTF-8 kodlanır. Ortak bağlam
+  `alr1|<kanonik-https-origin>|<sahip-uuid>|<anahtar-uuid>` değeridir.
+  HKDF info için başına `afterlife-vault|recovery-kdf|`, GCM AAD için
+  `afterlife-vault|recovery-envelope|` eklenir. İstek kurtarma sırrını
+  içermez. Biçim denetimi kanonik, dolgusuz Base64URL kullanır.
+- Android Keystore, yedekleme dışı yerel hesap anahtarı önbelleğini
+  şifreler. Önbellek hesap ve origin bazında ayrılır ve güncel kurtarma
+  zarfına bağlanır. Yeni cihazda geçerli JWT ve doğru kurtarma anahtarı
+  birlikte gerekir. Cihaz ve kurtarma kopyaları kaybolursa sunucu veya
+  parola sıfırlama emanetleri açamaz.
+- Kasa ekranında ekran yakalama, otomatik doldurma ve Android içerik
+  yakalama kapalıdır. Kurtarma alanı panoya yazmaz. Kullanıcı isterse
+  kendi kopyasını yapıştırabilir. Kurtarma kodu ekran durumu veya Android
+  yedeği olarak kaydedilmez.
+- Anahtar dönüşümü, hesap kurtarma ve alıcıya anahtar aktarımı
+  uygulanmadı. Origin değişikliği mevcut kurtarma zarfının açılmasını
+  engeller ve ayrı, doğrulanmış taşıma işlemi gerektirir.
+
+### Migration ve test kapısı
+
+`0003_vault_recovery.sql` kurtarma tablosu ile nullable emanet anahtarı
+referansını ekler. `0002_encrypted_vault.sql` ile birlikte mevcut satırları
+değiştirmez. İzole geri alma provası transaction/savepoint ve ayrı
+veritabanlarına `pg_dump`/`pg_restore` ile yapılır. Üretimde özellik
+kapatılarak ve önceki uygulama sürümüne dönülerek geri alınabilir.
+Eski yedekler, alındıkları sırada mevcut olan şifreli kayıtları geri
+getirebilir. Yazılmış zarfları veya bağlı kayıtları silmek olağan geri
+alma adımı değildir.
+
+Backend normal uygulamada kapalıdır. Test uygulaması FastAPI bağımlılığını
+yalıtılmış olarak değiştirir. Android’de yalnızca debug derlemesinde
+`-PafterlifeVaultRecoveryTestEnabled=true` ile arayüz açılabilir. Yayın
+derlemesi bu seçeneği içermez. `tests/vault_https_harness.py` geçici
+PostgreSQL, sentetik hesaplar, geçici TLS sertifikası ve döngü adresiyle
+sözleşme testine hizmet eder. Android HTTPS testinde güvenilen sertifika
+yalnızca bu test istemcisinde yüklenir.
 
 ## Alıcılar
 
@@ -453,7 +488,7 @@ kullanıcıya aitse genel `404`; geçersiz alan/path değeri `422`.
 
 - Vault kayıtları PostgreSQL'de saklanır ve API'de yalnızca JWT sahibi tarafından
   erişilebilir.
-- Yeni şifreli emanet API'si Faz 2A boyunca yalnızca sentetik testlerde açılır.
+- Yeni şifreli emanet ve kurtarma API'leri yalnızca yalıtılmış testlerde açılır.
 - Erişim kodu uç noktaları kayıt yönetimi sunar; alıcı için kod doğrulama,
   kodu tüketme veya vault içeriğini serbest bırakma uç noktası tanımlı değildir.
 - `VAULT_RECIPIENT` ilişkisini yöneten HTTP uç noktası mevcut değildir.
@@ -473,6 +508,6 @@ Uygulamayı başlatmak ve API'leri kullanmak için:
   doğrulanmış gönderen için `MAIL_FROM`. Bu modda SMTP değişkenleri kullanılmaz.
 
 Tablo ve indeksleri oluşturmak veya güncellemek için `python init_db.py`
-çalıştırın. Komut kayıt kanıtı ve şifreli emanet migration dosyalarını uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
+çalıştırın. Komut kayıt kanıtı, şifreli emanet ve kurtarma migration dosyalarını uygular. Daha önce doğrulanmış ancak hesabı oluşturulmamış e-posta
 adresleri yeni bir kod ile kayıt kanıtı almalıdır.
 İlk e-posta doğrulama isteği SMTP sunucusuna erişebilmelidir.

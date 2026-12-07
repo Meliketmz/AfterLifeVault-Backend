@@ -7,6 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,11 +17,13 @@ import psycopg
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.errors import UndefinedTable
 
 
 AUTH = "/api/auth"
 EMAIL = f"{AUTH}/email-verification"
 VAULT = "/api/vault-items"
+RECOVERY = "/api/vault-recovery"
 RECIPIENTS = "/api/recipients"
 CODES = "/api/access-codes"
 
@@ -67,7 +70,7 @@ class AuthIntegrationTests(unittest.TestCase):
         from database import Database
         from main import app
         from schema import SCHEMA_SQL, create_schema
-        from vault import encrypted_vault_available
+        from vault_recovery import encrypted_vault_available
 
         cls.connection.execute(SCHEMA_SQL)
         cls.legacy_email = f"{uuid4().hex}@example.test"
@@ -85,7 +88,7 @@ class AuthIntegrationTests(unittest.TestCase):
             create_schema(test_database)
         finally:
             test_database.close()
-        for name in ("auth", "email_verification", "security", "vault", "recipient", "access_code"):
+        for name in ("auth", "email_verification", "security", "vault", "vault_recovery", "recipient", "access_code"):
             cls.addClassCleanup(importlib.import_module(name).database.close)
         cls.client = TestClient(app)
         cls.addClassCleanup(cls.client.close)
@@ -328,6 +331,7 @@ class AuthIntegrationTests(unittest.TestCase):
         email = self.email()
         account = self.create_account(email)
         valid = self.authorization(email)
+        self.setup_vault_recovery(valid)
         now = datetime.now(timezone.utc)
         claims = {
             "iss": "afterlifevault-api", "sub": account["id"],
@@ -337,7 +341,7 @@ class AuthIntegrationTests(unittest.TestCase):
         expired = jwt.encode(
             {**claims, "exp": now - timedelta(minutes=5)}, self.jwt_key, algorithm="HS256",
         )
-        for path in (VAULT, RECIPIENTS, CODES):
+        for path in (VAULT, RECOVERY, RECIPIENTS, CODES):
             self.assertEqual(self.client.get(path, headers=valid).status_code, 200)
             for case, token in (("missing", None), ("invalid signature", invalid), ("expired", expired)):
                 with self.subTest(path=path, case=case):
@@ -355,6 +359,7 @@ class AuthIntegrationTests(unittest.TestCase):
         return {"content": f"alv1.{record_id or uuid4()}.{segment(12)}.{segment(32)}.{segment(40)}"}
 
     def create_owned_records(self, headers):
+        self.setup_vault_recovery(headers)
         vault = self.encrypted_fixture()
         recipient = {"name": "Synthetic Recipient", "email": self.email()}
         vault_response = self.client.post(VAULT, json=vault, headers=headers)
@@ -390,14 +395,17 @@ class AuthIntegrationTests(unittest.TestCase):
                 self.assertEqual(other_list.status_code, 200)
                 self.assertEqual([row["id"] for row in other_list.json()], [other_id])
                 self.assertEqual(self.client.get(owner_path, headers=other).status_code, 404)
+                mutation_headers = {
+                    **other, "If-Match": '"' + sha256(fields["content"].encode()).hexdigest() + '"',
+                } if path == VAULT else other
                 if path != RECIPIENTS:
                     update = fields if path == VAULT else {
                         "code_hash": fields["code_hash"], "expires_at": fields["expires_at"], "used": True,
                     }
                     self.assertEqual(
-                        self.client.put(owner_path, json=update, headers=other).status_code, 404,
+                        self.client.put(owner_path, json=update, headers=mutation_headers).status_code, 404,
                     )
-                self.assertEqual(self.client.delete(owner_path, headers=other).status_code, 404)
+                self.assertEqual(self.client.delete(owner_path, headers=mutation_headers).status_code, 404)
                 self.assertEqual(self.client.get(owner_path, headers=owner).status_code, 200)
         self.assertEqual(
             self.client.post(CODES, json=owner_records[CODES][1], headers=other).status_code, 404,
@@ -407,6 +415,7 @@ class AuthIntegrationTests(unittest.TestCase):
         email = self.email()
         account = self.create_account(email)
         headers = self.authorization(email)
+        self.setup_vault_recovery(headers)
         legacy_id = uuid4()
         self.connection.execute(
             'INSERT INTO "VAULT_ITEM" ("Id", "OwnerUserId", "Title", "Type", "Content") '
@@ -414,12 +423,13 @@ class AuthIntegrationTests(unittest.TestCase):
             (legacy_id, account["id"]),
         )
         legacy_path = f"{VAULT}/{legacy_id}"
+        legacy_mutation = {**headers, "If-Match": '"' + sha256(b"synthetic legacy text").hexdigest() + '"'}
         self.assertEqual(self.client.get(VAULT, headers=headers).json(), [])
         self.assertEqual(self.client.get(legacy_path, headers=headers).status_code, 404)
         self.assertEqual(self.client.put(
-            legacy_path, json=self.encrypted_fixture(legacy_id), headers=headers,
+            legacy_path, json=self.encrypted_fixture(legacy_id), headers=legacy_mutation,
         ).status_code, 404)
-        self.assertEqual(self.client.delete(legacy_path, headers=headers).status_code, 404)
+        self.assertEqual(self.client.delete(legacy_path, headers=legacy_mutation).status_code, 404)
         stored = self.connection.execute(
             'SELECT "Content", "EncryptionVersion" FROM "VAULT_ITEM" WHERE "Id" = %s', (legacy_id,),
         ).fetchone()
@@ -433,16 +443,22 @@ class AuthIntegrationTests(unittest.TestCase):
         self.assertEqual(record["owner_user_id"], account["id"])
         self.assertEqual(record["title"], "Encrypted text")
         path = f"{VAULT}/{record['id']}"
+        original_revision = {**headers, "If-Match": created.headers["ETag"]}
         self.assertEqual(self.client.post(VAULT, json=body, headers=headers).status_code, 409)
         self.assertEqual(self.client.get(path, headers=headers).json(), record)
         self.assertEqual(self.client.get(VAULT, headers=headers).json(), [record])
 
-        self.assertEqual(self.client.put(path, json=self.encrypted_fixture(), headers=headers).status_code, 422)
+        self.assertEqual(self.client.put(path, json=self.encrypted_fixture(), headers=original_revision).status_code, 422)
         revised = self.encrypted_fixture(record["id"])
-        updated = self.client.put(path, json=revised, headers=headers)
+        self.assertEqual(self.client.put(path, json=revised, headers=headers).status_code, 428)
+        self.assertEqual(self.client.delete(path, headers={**headers, "If-Match": "*"}).status_code, 422)
+        updated = self.client.put(path, json=revised, headers=original_revision)
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()["content"], revised["content"])
-        self.assertEqual(self.client.delete(path, headers=headers).status_code, 204)
+        self.assertEqual(self.client.put(path, json=body, headers=original_revision).status_code, 412)
+        self.assertEqual(self.client.delete(path, headers=original_revision).status_code, 412)
+        self.assertEqual(self.client.get(path, headers=headers).json(), updated.json())
+        self.assertEqual(self.client.delete(path, headers={**headers, "If-Match": updated.headers["ETag"]}).status_code, 204)
         self.assertEqual(self.client.get(path, headers=headers).status_code, 404)
         self.assertEqual(self.client.get(VAULT, headers=headers).json(), [])
 
@@ -450,6 +466,7 @@ class AuthIntegrationTests(unittest.TestCase):
         email = self.email()
         self.create_account(email)
         headers = self.authorization(email)
+        self.setup_vault_recovery(headers)
         valid = self.encrypted_fixture()
         parts = valid["content"].split(".")
         sentinel = "synthetic-sensitive-field"
@@ -480,3 +497,118 @@ class AuthIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.get(VAULT).status_code, 401)
         self.assertEqual(self.client.get(VAULT, headers=headers).status_code, 403)
         self.assertEqual(self.client.post(VAULT, json=self.encrypted_fixture(), headers=headers).status_code, 403)
+        self.assertEqual(self.client.get(RECOVERY, headers=headers).status_code, 403)
+
+    @staticmethod
+    def recovery_fixture():
+        def segment(size):
+            return base64.urlsafe_b64encode(secrets.token_bytes(size)).decode("ascii").rstrip("=")
+
+        return {"envelope": f"alr1.{uuid4()}.{segment(32)}.{segment(12)}.{segment(48)}"}
+
+    def setup_vault_recovery(self, headers):
+        data = self.recovery_fixture()
+        response = self.client.put(RECOVERY, json=data, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        return data
+
+    def test_recovery_is_owner_scoped_immutable_and_idempotent(self):
+        first, second = self.email(), self.email()
+        first_account = self.create_account(first)
+        self.create_account(second)
+        owner, other = self.authorization(first), self.authorization(second)
+        self.assertEqual(self.client.get(VAULT, headers=owner).status_code, 409)
+        self.assertIsNone(self.client.get(RECOVERY, headers=owner).json()["envelope"])
+        original = self.setup_vault_recovery(owner)
+        replay = self.client.put(RECOVERY, json=original, headers=owner)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.headers["Cache-Control"], "no-store")
+        self.assertEqual(replay.json(), {"owner_user_id": first_account["id"], **original})
+        self.assertEqual(self.client.put(RECOVERY, json=self.recovery_fixture(), headers=owner).status_code, 409)
+        self.assertIsNone(self.client.get(RECOVERY, headers=other).json()["envelope"])
+        self.assertEqual(self.client.put(RECOVERY, json=original, headers=other).status_code, 409)
+        self.assertIsNone(self.client.get(RECOVERY, headers=other).json()["envelope"])
+        distinct = self.setup_vault_recovery(other)
+        self.assertEqual(self.client.get(RECOVERY, headers=owner).json()["envelope"], original["envelope"])
+        self.assertEqual(self.client.get(RECOVERY, headers=other).json()["envelope"], distinct["envelope"])
+
+    def test_recovery_rejects_plaintext_bad_lengths_and_versions_without_echo(self):
+        email = self.email()
+        self.create_account(email)
+        headers = self.authorization(email)
+        valid = self.recovery_fixture()["envelope"]
+        sentinel = "synthetic-recovery-sentinel"
+        for payload in (
+            {"envelope": valid, "recovery_secret": sentinel},
+            {"envelope": sentinel},
+            {"envelope": valid.replace("alr1.", "alr2.")},
+            {"envelope": valid[:-1]},
+            {"envelope": valid[:-1] + "="},
+        ):
+            response = self.client.put(RECOVERY, json=payload, headers=headers)
+            self.assertEqual(response.status_code, 422)
+            self.assertNotIn(sentinel, response.text)
+
+    def test_concurrent_recovery_initializations_do_not_overwrite(self):
+        email = self.email()
+        self.create_account(email)
+        headers = self.authorization(email)
+        candidates = [self.recovery_fixture(), self.recovery_fixture()]
+        gate = Barrier(len(candidates))
+
+        def create(payload):
+            gate.wait(timeout=5)
+            return self.client.put(RECOVERY, json=payload, headers=headers).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(create, candidates))
+        self.assertEqual(sorted(outcomes), [200, 409])
+        winner = candidates[outcomes.index(200)]
+        self.assertEqual(self.client.get(RECOVERY, headers=headers).json()["envelope"], winner["envelope"])
+        self.assertEqual(self.client.put(RECOVERY, json=winner, headers=headers).status_code, 200)
+
+    def test_old_schema_returns_service_unavailable_without_leaking_details(self):
+        email = self.email()
+        self.create_account(email)
+        headers = self.authorization(email)
+        with patch("vault_recovery.database.fetch_one", side_effect=UndefinedTable()):
+            for path in (RECOVERY, VAULT):
+                response = self.client.get(path, headers=headers)
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("VAULT_RECOVERY", response.text)
+        with patch("vault_recovery.database.execute_returning", side_effect=UndefinedTable()):
+            response = self.client.put(RECOVERY, headers=headers, json=self.recovery_fixture())
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn("VAULT_RECOVERY", response.text)
+
+    def test_migration_rehearsal_rolls_back_columns_and_preserves_legacy_rows(self):
+        migration_schema = sql.Identifier(f"rollback_{uuid4().hex}")
+        path = Path(__file__).parents[1] / "migrations" / "0003_vault_recovery.sql"
+        from schema import SCHEMA_SQL
+
+        with self.connection.transaction(force_rollback=True):
+            self.connection.execute(sql.SQL("CREATE SCHEMA {}").format(migration_schema))
+            self.connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(migration_schema))
+            self.connection.execute(SCHEMA_SQL)
+            owner_id = self.connection.execute(
+                """INSERT INTO "USER" ("Name", "Email") VALUES ('Synthetic', 'migration@example.test')
+                RETURNING "Id" """
+            ).fetchone()[0]
+            legacy_id = self.connection.execute(
+                """INSERT INTO "VAULT_ITEM" ("OwnerUserId", "Title", "Type", "Content")
+                VALUES (%s, 'Legacy', 'message', 'synthetic legacy') RETURNING "Id" """,
+                (owner_id,),
+            ).fetchone()[0]
+            with self.connection.transaction(force_rollback=True):
+                self.connection.execute(path.read_text(encoding="utf-8"))
+                self.connection.execute(path.read_text(encoding="utf-8"))
+                record = self.connection.execute(
+                    'SELECT "Content", "AccountKeyId" FROM "VAULT_ITEM" WHERE "Id" = %s', (legacy_id,),
+                ).fetchone()
+                self.assertEqual(record, ("synthetic legacy", None))
+            self.assertIsNone(self.connection.execute(
+                "SELECT to_regclass('\"VAULT_RECOVERY\"')",
+            ).fetchone()[0])
+            self.assertEqual(self.connection.execute(
+                'SELECT "Content" FROM "VAULT_ITEM" WHERE "Id" = %s', (legacy_id,),
+            ).fetchone()[0], "synthetic legacy")
