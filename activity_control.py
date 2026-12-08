@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from database import Database
 from email_verification import _verification_secret
-from mail import get_email_sender
+from mail import BrevoEmailSender, get_email_sender
 from people import lock_owner
 from security import get_current_user_id
 
@@ -166,9 +166,13 @@ def approve(payload: ApprovalWrite, response: Response, authorization: Annotated
     response.headers["Cache-Control"] = "no-store"
 
 
-def send_notice(email: str, subject: str, body: str) -> bool:
+def send_notice(email: str, subject: str, body: str, notice_id: UUID) -> bool:
     try:
-        get_email_sender().send(recipients=email, subject=subject, body=body)
+        sender = get_email_sender()
+        if isinstance(sender, BrevoEmailSender):
+            sender.send(recipients=email, subject=subject, body=body, idempotency_key=str(notice_id))
+        else:
+            sender.send(recipients=email, subject=subject, body=body)
     except Exception:
         # Sağlayıcı hata gövdesi, adres ve kod loglara yazılmaz.
         logger.warning("Aktiflik bildirimi gönderilemedi. Sonraki kontrolde yeniden denenecek.")
@@ -216,44 +220,51 @@ def queue_approvals(cursor, owner_id: UUID, event_id: UUID) -> None:
         """, (uuid4(), event_id, owner_id, contact["contact_id"], contact["invitation_id"], contact["email"]))
 
 
-def deliver_owner_notices(owner_id: UUID) -> None:
+def deliver_owner_notices(owner_id: UUID) -> int:
     # Olay ve onay kimliklerini e-posta çağrısından önce kalıcılaştır.
     with database.connection() as connection, connection.cursor() as cursor:
         lock_owner(cursor, owner_id)
         event = current_event(cursor, owner_id)
         if event is None:
-            return
+            return 0
         event_id = event["id"]
         if event["phase"] == "waiting" and event["reminder_sent_at"] is None:
             cursor.execute('SELECT "Email" AS email FROM "USER" WHERE "Id" = %s', (owner_id,))
             owner = cursor.fetchone()
             if send_notice(owner["email"], "AfterLife Vault aktiflik hatırlatması",
-                           "Aktiflik Kontrolü ekranında Aktifim düğmesine basın. Bekleme sonunda vekil onayı istenir."):
+                           "Aktiflik Kontrolü ekranında Aktifim düğmesine basın. Bekleme sonunda vekil onayı istenir.", event_id):
                 sent = now_utc()
                 cursor.execute("UPDATE activity_event SET reminder_sent_at = %s, wait_until = %s WHERE id = %s",
                                (sent, sent + timedelta(days=event["waiting_days"]), event_id))
-        elif event["phase"] == "approvals":
-            deliver_approval_codes(cursor, owner_id, event_id)
+                return 0
+            return 1
+        if event["phase"] == "approvals":
+            return deliver_approval_codes(cursor, owner_id, event_id)
+        return 0
 
 
-def deliver_approval_codes(cursor, owner_id: UUID, event_id: UUID) -> None:
+def deliver_approval_codes(cursor, owner_id: UUID, event_id: UUID) -> int:
     cursor.execute(f"""
         SELECT v.*, a.id AS approval_id FROM ({VERIFIED_CONTACTS}) v
         JOIN activity_approval a ON a.event_id = %s AND a.invitation_id = v.invitation_id
         WHERE a.sent_at IS NULL
     """, (owner_id, event_id))
+    failures = 0
     for contact in cursor.fetchall():
         approval_id = contact["approval_id"]
         code = approval_code(event_id, approval_id, contact["invitation_id"])
         if send_notice(contact["email"], "AfterLife Vault vekil onayı",
                        f"Olay kimliği: {event_id}\nOnay kimliği: {approval_id}\nOnay kodu: {code}\n"
-                       "Yetkili Giriş ekranındaki Vekil Onayı bölümünü kullanın. Kod 7 gün geçerlidir."):
+                       "Yetkili Giriş ekranındaki Vekil Onayı bölümünü kullanın. Kod 7 gün geçerlidir.", approval_id):
             sent = now_utc()
             cursor.execute("UPDATE activity_approval SET sent_at = %s, expires_at = %s WHERE id = %s",
                            (sent, sent + APPROVAL_LIFETIME, approval_id))
+        else:
+            failures += 1
+    return failures
 
 
-def run_due_checks() -> None:
+def run_due_checks() -> int:
     now = now_utc()
     owners = database.fetch_all("""
         SELECT s.owner_id FROM activity_settings s
@@ -262,14 +273,16 @@ def run_due_checks() -> None:
            OR (e.phase = 'waiting' AND (e.wait_until IS NULL OR e.wait_until <= %s))
            OR e.phase = 'approvals'
     """, (now, now))
+    failures = 0
     for owner in owners:
         try:
             advance_owner(owner["owner_id"])
-            deliver_owner_notices(owner["owner_id"])
+            failures += deliver_owner_notices(owner["owner_id"])
         except HTTPException as failure:
             if failure.status_code != 404:
                 raise
+    return failures
 
 
 if __name__ == "__main__":
-    run_due_checks()
+    raise SystemExit(1 if run_due_checks() else 0)

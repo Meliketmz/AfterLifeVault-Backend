@@ -119,28 +119,42 @@ class BrevoEmailSender:
         body: str,
         html: bool = False,
         sender: str | None = None,
-    ) -> None:
+        idempotency_key: str | None = None,
+        track_delivery: bool = False,
+    ) -> str | None:
         addresses = [recipients] if isinstance(recipients, str) else recipients
         addresses = [address.strip() for address in addresses if address.strip()]
         if not addresses or not subject.strip() or not body:
             raise ValueError("Alıcı, konu ve içerik zorunludur.")
 
-        payload = json.dumps({
+        payload = {
             "sender": {"email": sender or self._from_address},
             "to": [{"email": address} for address in addresses],
             "subject": subject.strip(),
             "htmlContent" if html else "textContent": body,
-        }).encode("utf-8")
+        }
+        if idempotency_key:
+            payload["headers"] = {"idempotencyKey": idempotency_key}
+        encoded = json.dumps(payload).encode("utf-8")
         connection = http.client.HTTPSConnection("api.brevo.com", timeout=10)
         try:
-            connection.request("POST", "/v3/smtp/email", body=payload, headers={
+            connection.request("POST", "/v3/smtp/email", body=encoded, headers={
                 "api-key": self._api_key,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             })
             with connection.getresponse() as response:
+                if response.status == 429:
+                    raise RuntimeError("E-posta sağlayıcısı istek sınırına ulaştı.")
                 if response.status != 201:
                     raise RuntimeError("E-posta sağlayıcısı gönderimi kabul etmedi.")
+                if track_delivery:
+                    data = json.loads(response.read(4096))
+                    message_id = data.get("messageId") if isinstance(data, dict) else None
+                    if not isinstance(message_id, str) or not message_id.strip():
+                        raise RuntimeError("E-posta kabul edildi. Takip kimliği alınamadı; yeniden göndermeden logu kontrol edin.")
+                    return message_id
+                return None
         except (OSError, http.client.HTTPException, ValueError):
             # Sağlayıcı yanıtını, API anahtarını veya e-posta içeriğini günlüğe taşıma.
             raise RuntimeError("E-posta sağlayıcısına ulaşılamadı.") from None

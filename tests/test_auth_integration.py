@@ -416,6 +416,58 @@ class AuthIntegrationTests(unittest.TestCase):
             self.client.post(CODES, json=owner_records[CODES][1], headers=other).status_code, 404,
         )
 
+    def test_people_and_assignments_persist_across_separate_logins(self):
+        contacts = "/api/trusted-contacts"
+        assignments = "/api/recipient-assignments"
+        email_a, email_b = self.email(), self.email()
+        for email in (email_a, email_b):
+            self.create_account(email)
+
+        first_login = self.authorization(email_a)
+        records = self.create_owned_records(first_login)
+        item_id = records[VAULT][0]
+        recipient_id = records[RECIPIENTS][0]
+        contact = self.client.post(
+            contacts, json={"name": "Synthetic Trustee", "email": self.email()}, headers=first_login,
+        )
+        self.assertEqual(contact.status_code, 201)
+        contact_id = contact.json()["id"]
+        person_update = {"name": "Updated Trustee", "email": contact.json()["email"]}
+        self.assertEqual(self.client.put(f"{contacts}/{contact_id}", json=person_update, headers=first_login).status_code, 200)
+        recipient_update = {**records[RECIPIENTS][1], "name": "Updated Recipient"}
+        self.assertEqual(
+            self.client.put(f"{RECIPIENTS}/{recipient_id}", json=recipient_update, headers=first_login).status_code, 200,
+        )
+        link = f"{assignments}/{recipient_id}/{item_id}"
+        self.assertEqual(self.client.put(link, headers=first_login).status_code, 204)
+
+        def assert_saved(headers):
+            for path, record_id, name in (
+                (contacts, contact_id, "Updated Trustee"), (RECIPIENTS, recipient_id, "Updated Recipient"),
+            ):
+                rows = self.client.get(path, headers=headers)
+                self.assertEqual(rows.status_code, 200)
+                self.assertEqual([(row["id"], row["name"], row["status"]) for row in rows.json()],
+                                 [(record_id, name, "draft")])
+            self.assertEqual(self.client.get(f"{assignments}/{recipient_id}", headers=headers).json(),
+                             [{"id": item_id, "category": "messages"}])
+
+        self.assertEqual(self.client.get(contacts).status_code, 401)
+        assert_saved(self.authorization(email_a))
+        other = self.authorization(email_b)
+        for path in (contacts, RECIPIENTS, f"{assignments}/catalog"):
+            response = self.client.get(path, headers=other)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), [])
+        self.assertEqual(self.client.get(f"{assignments}/{recipient_id}", headers=other).status_code, 404)
+        self.assertEqual(self.client.put(link, headers=other).status_code, 404)
+        final_login = self.authorization(email_a)
+        assert_saved(final_login)
+        self.assertEqual(self.client.delete(link, headers=final_login).status_code, 204)
+        self.assertEqual(self.client.get(f"{assignments}/{recipient_id}", headers=final_login).json(), [])
+        self.assertEqual(self.client.delete(f"{RECIPIENTS}/{recipient_id}", headers=final_login).status_code, 204)
+        self.assertEqual(self.client.delete(f"{contacts}/{contact_id}", headers=final_login).status_code, 204)
+
     def test_encrypted_crud_keeps_legacy_plaintext_out_of_api(self):
         email = self.email()
         account = self.create_account(email)
